@@ -27,7 +27,7 @@ namespace Desktop {
 
         bool              m_blur          = false;
         bool              m_blurXray      = false;
-        int               m_rounding      = 0;
+        Math::SCornerRadii m_rounding;
         float             m_roundingPower = 2.F;
     };
 }
