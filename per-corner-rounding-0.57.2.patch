@@ -1,0 +1,3307 @@
+diff --git a/hyprtester/src/tests/main/hyprctl.cpp b/hyprtester/src/tests/main/hyprctl.cpp
+index bc9bdd7..02dc30e 100644
+--- a/hyprtester/src/tests/main/hyprctl.cpp
++++ b/hyprtester/src/tests/main/hyprctl.cpp
+@@ -189,6 +189,139 @@ TEST_CASE(hyprctlSubmap) {
+     EXPECT(getCommandStdOut("hyprctl submap -j | jq -r \".\""), "default");
+ }
+ 
++TEST_CASE(hyprctlRoundingConfigOutput) {
++    CScopeGuard guard = {[]() { getFromSocket("/reload"); }};
++
++    OK(getFromSocket("/eval hl.config({ decoration = { rounding = 10 } })"));
++    EXPECT(getFromSocket("/getoption decoration:rounding"), "int: 10\nset: true");
++    EXPECT(hyprctlJsonMatches("getoption decoration:rounding", ".int == 10 and (has(\"corners\") | not) and (has(\"css\") | not)"), true);
++    EXPECT(getFromSocket("/getoption decoration.rounding"), "int: 10\nset: true");
++    EXPECT(hyprctlJsonMatches("getoption decoration.rounding", ".int == 10 and (has(\"corners\") | not) and (has(\"css\") | not)"), true);
++    OK(getFromSocket("/eval assert(hl.get_config('decoration:rounding') == 10)"));
++
++    OK(getFromSocket("/eval hl.config({ decoration = { rounding = { top_left = 1, top_right = 2, bottom_right = 3, bottom_left = 4 } } })"));
++    EXPECT(getFromSocket("/getoption decoration:rounding"), "corners: 1 2 3 4\nset: true");
++    EXPECT(hyprctlJsonMatches("getoption decoration:rounding", ".corners == \"1 2 3 4\" and (has(\"int\") | not) and (has(\"css\") | not)"), true);
++    EXPECT(hyprctlJsonMatches("getoption decoration.rounding", ".corners == \"1 2 3 4\" and (has(\"int\") | not) and (has(\"css\") | not)"), true);
++    EXPECT(descriptionsMatch(R"(any(.[]; .name == "decoration:rounding" and .default == 0 and .current == "1 2 3 4" and .min == 0 and .max == 100))"), true);
++    OK(getFromSocket("/eval local r = hl.get_config('decoration:rounding'); assert(type(r) == 'table' and r.top_left == 1 and r.top_right == 2 and r.bottom_right == 3 and "
++                     "r.bottom_left == 4 and r.top == nil and r.right == nil and r.bottom == nil and r.left == nil)"));
++
++    for (const auto invalid : {
++             "{top = 9}",
++             "{right = 9}",
++             "{bottom = 9}",
++             "{left = 9}",
++             "{top_left = 9, unknown = 5}",
++             "{1, 2, 3, 4}",
++             "{top_left = 9, [1] = 2}",
++             "-1",
++             "101",
++             "{top_left = 9, bottom_left = 101}",
++         }) {
++        NOK(getFromSocket(std::format("/eval hl.config({{ decoration = {{ rounding = {} }} }})", invalid)));
++        EXPECT(getFromSocket("/getoption decoration:rounding"), "corners: 1 2 3 4\nset: true");
++    }
++    OK(getFromSocket("/eval local r = hl.get_config('decoration:rounding'); assert(r.top_left == 1 and r.top_right == 2 and r.bottom_right == 3 and r.bottom_left == 4)"));
++
++    OK(getFromSocket("/eval hl.config({ decoration = { rounding = { top_right = 7 } } })"));
++    EXPECT(hyprctlJsonMatches("getoption decoration:rounding", ".corners == \"0 7 0 0\""), true);
++
++    // Equal named fields preserve the original scalar API shape, too.
++    OK(getFromSocket("/eval hl.config({ decoration = { rounding = { top_left = 4, top_right = 4, bottom_right = 4, bottom_left = 4 } } })"));
++    EXPECT(getFromSocket("/getoption decoration:rounding"), "int: 4\nset: true");
++    EXPECT(hyprctlJsonMatches("getoption decoration:rounding", ".int == 4"), true);
++    EXPECT(descriptionsMatch(R"(any(.[]; .name == "decoration:rounding" and .default == 0 and .current == 4))"), true);
++    OK(getFromSocket("/eval assert(hl.get_config('decoration:rounding') == 4)"));
++
++    OK(getFromSocket("/eval hl.config({ decoration = { rounding = true } }); assert(hl.get_config('decoration:rounding') == 1)"));
++    OK(getFromSocket("/eval hl.config({ decoration = { rounding = {} } }); assert(hl.get_config('decoration:rounding') == 0)"));
++}
++
++TEST_CASE(hyprctlRoundingOverrides) {
++    CScopeGuard guard = {[]() {
++        Tests::killAllWindows();
++        getFromSocket("/reload");
++        getFromSocket("/dispatch hl.dsp.focus({ workspace = '1' })");
++    }};
++
++    OK(getFromSocket("/eval hl.config({ decoration = { rounding = { top_left = 1, top_right = 2, bottom_right = 3, bottom_left = 4 }, rounding_power = 4 } })"));
++    OK(getFromSocket("/dispatch hl.dsp.focus({ workspace = '69' })"));
++    SPAWN_KITTY("kitty_rounding");
++
++    const auto rounding = []() { return getFromSocket("/getprop class:kitty_rounding rounding"); };
++    EXPECT(rounding(), "1 2 3 4");
++    setWindowProp("class:kitty_rounding", "rounding", "relative +2");
++    EXPECT(rounding(), "3 4 5 6");
++    setWindowProp("class:kitty_rounding", "rounding", "unset");
++    EXPECT(rounding(), "1 2 3 4");
++
++    OK(getFromSocket("r/eval hl.workspace_rule({ workspace = '69', no_rounding = true })"));
++    EXPECT(rounding(), "0");
++    setWindowProp("class:kitty_rounding", "rounding", "relative 1");
++    EXPECT(rounding(), "1");
++    setWindowProp("class:kitty_rounding", "rounding", "unset");
++    EXPECT(rounding(), "0");
++
++    OK(getFromSocket("r/eval _G.hyprtester_rounding_rule = hl.window_rule({ name = 'hyprtester-rounding', match = { class = '^kitty_rounding$' }, "
++                     "rounding = { top_left = 10, top_right = 20, bottom_right = 30, bottom_left = 40 } })"));
++    EXPECT(rounding(), "10 20 30 40");
++
++    for (const auto invalid : {
++             "{top = 9}",
++             "{right = 9}",
++             "{bottom = 9}",
++             "{left = 9}",
++             "{top_left = 9, unknown = 5}",
++             "{1, 2, 3, 4}",
++             "{top_left = 9, [1] = 2}",
++             "-1",
++             "101",
++             "{top_left = 9, bottom_left = 101}",
++         }) {
++        NOK(getFromSocket(std::format("r/eval hl.window_rule({{ name = 'hyprtester-rounding', rounding = {} }})", invalid)));
++        EXPECT(rounding(), "10 20 30 40");
++    }
++
++    // Raw values survive power adjustment and a window smaller than the requested radii.
++    OK(getFromSocket("/dispatch hl.dsp.window.float({ action = 'set', window = 'class:kitty_rounding' })"));
++    setWindowProp("class:kitty_rounding", "max_size", "40 40");
++    setWindowProp("class:kitty_rounding", "rounding", "25 50 75 100");
++    EXPECT(rounding(), "25 50 75 100");
++    EXPECT(getFromSocket("j/getprop class:kitty_rounding rounding"), R"({"rounding": [25,50,75,100]})");
++
++    OK(getFromSocket("r/eval hl.window_rule({ name = 'hyprtester-rounding', rounding = { top_right = 7 } })"));
++    EXPECT(rounding(), "25 50 75 100");
++    setWindowProp("class:kitty_rounding", "rounding", "unset");
++    EXPECT(rounding(), "0 7 0 0");
++    setWindowProp("class:kitty_rounding", "rounding", "relative -3");
++    EXPECT(rounding(), "0 4 0 0");
++
++    for (const auto invalid : {"-1 20 -3 40", "-5", "101", "1 2 3 101", "1 2 3 bad"}) {
++        NOK(getFromSocket(std::format("/dispatch hl.dsp.window.set_prop({{ window = 'class:kitty_rounding', prop = 'rounding', value = '{}' }})", invalid)));
++        EXPECT(rounding(), "0 4 0 0");
++    }
++
++    setWindowProp("class:kitty_rounding", "rounding", "1 2 3 99");
++    setWindowProp("class:kitty_rounding", "rounding", "relative 5");
++    EXPECT(rounding(), "6 7 8 100");
++
++    setWindowProp("class:kitty_rounding", "rounding", "unset");
++    EXPECT(rounding(), "0 7 0 0");
++    OK(getFromSocket("r/eval hl.window_rule({ name = 'hyprtester-rounding', rounding = true })"));
++    EXPECT(rounding(), "1");
++    EXPECT(getFromSocket("j/getprop class:kitty_rounding rounding"), R"({"rounding": 1})");
++    OK(getFromSocket("/eval _G.hyprtester_rounding_rule:set_enabled(false)"));
++    EXPECT(rounding(), "0");
++    OK(getFromSocket("r/eval hl.workspace_rule({ workspace = '69', no_rounding = false })"));
++    EXPECT(rounding(), "1 2 3 4");
++
++    OK(getFromSocket("r/eval hl.config({ decoration = { rounding = { bottom_left = 9 } } })"));
++    EXPECT(rounding(), "0 0 0 9");
++    OK(getFromSocket("/reload"));
++    EXPECT(rounding(), "10");
++}
++
+ TEST_CASE(hyprctlJsonErrors) {
+     EXPECT(descriptionsMatch(R"(type == "array")"), true);
+ }
+diff --git a/hyprtester/src/tests/main/workspaces.cpp b/hyprtester/src/tests/main/workspaces.cpp
+index eb3f619..f4bb39a 100644
+--- a/hyprtester/src/tests/main/workspaces.cpp
++++ b/hyprtester/src/tests/main/workspaces.cpp
+@@ -465,12 +465,18 @@ SUBTEST(dynamicWsEffects) {
+ 
+     SPAWN_KITTY("bitch");
+ 
++    OK(getFromSocket("r/eval hl.config({ decoration = { rounding = { top_left = 5, top_right = 10, bottom_right = 15, bottom_left = 20 } } })"));
++    ASSERT(getFromSocket("/getprop class:bitch rounding"), "5 10 15 20");
++
+     OK(getFromSocket("r/eval hl.workspace_rule({ workspace = '69', border_size = 20 })"));
+     OK(getFromSocket("r/eval hl.workspace_rule({ workspace = '69', no_rounding = true })"));
+ 
+     ASSERT(getFromSocket("/getprop class:bitch border_size"), "20");
+     ASSERT(getFromSocket("/getprop class:bitch rounding"), "0");
+ 
++    OK(getFromSocket("r/eval hl.workspace_rule({ workspace = '69', no_rounding = false })"));
++    ASSERT(getFromSocket("/getprop class:bitch rounding"), "5 10 15 20");
++
+     OK(getFromSocket("/reload"));
+ 
+     Tests::killAllWindows();
+diff --git a/meta/generateLuaStubs.py b/meta/generateLuaStubs.py
+index f157a6e..9b98dda 100644
+--- a/meta/generateLuaStubs.py
++++ b/meta/generateLuaStubs.py
+@@ -244,6 +244,7 @@ def lua_type_from_config_ctor(ctor: str) -> str:
+         "CLuaConfigColor": "string",
+         "CLuaConfigVec2": "HL.Vec2Like",
+         "CLuaConfigCssGap": "integer|HL.CssGap",
++        "CLuaConfigCorners": "integer|boolean|HL.Corners",
+         "CLuaConfigFontWeight": "integer|string",
+         "CLuaConfigGradient": "string|HL.Gradient",
+     }
+@@ -263,6 +264,7 @@ def parse_config_values(root: Path) -> dict[str, str]:
+         "Color": "string",
+         "Vec2": "HL.Vec2Like",
+         "CssGap": "integer|HL.CssGap",
++        "Corners": "integer|boolean|HL.Corners",
+         "FontWeight": "integer|string",
+         "Gradient": "string|HL.Gradient",
+     }
+@@ -342,6 +344,7 @@ def extract_initializer_body(source: str, array_name: str) -> str:
+ 
+ def parse_descriptor_fields(root: Path) -> dict[str, dict[str, str]]:
+     source = read_text(root / "src/config/lua/bindings/LuaBindingsConfigRules.cpp")
++    source += "\n" + read_text(root / "src/config/lua/bindings/LuaBindingsInternal.hpp")
+     arrays = {
+         "MONITOR_FIELDS": "HL.MonitorSpec",
+         "DEVICE_FIELDS": "HL.DeviceSpec",
+@@ -609,6 +612,7 @@ def generate_stub(root: Path) -> str:
+     lines.append("---@alias HL.WindowSelector string|integer|HL.Window")
+     lines.append("---@alias HL.Vec2Like HL.Vec2|{x:number, y:number}|{number, number}|string")
+     lines.append("---@alias HL.CssGap integer|{top?:integer, right?:integer, bottom?:integer, left?:integer}")
++    lines.append("---@alias HL.Corners {top_left?:integer, top_right?:integer, bottom_right?:integer, bottom_left?:integer}")
+     lines.append("---@alias HL.Gradient string|{colors:string[], angle?:number}")
+     lines.append("")
+     lines.append("---@class HL.Dispatcher")
+diff --git a/src/config/lua/bindings/LuaBindingsInternal.hpp b/src/config/lua/bindings/LuaBindingsInternal.hpp
+index 86750d4..6a7f849 100644
+--- a/src/config/lua/bindings/LuaBindingsInternal.hpp
++++ b/src/config/lua/bindings/LuaBindingsInternal.hpp
+@@ -8,6 +8,7 @@
+ #include "../types/LuaConfigFloat.hpp"
+ #include "../types/LuaConfigGradient.hpp"
+ #include "../types/LuaConfigInt.hpp"
++#include "../types/LuaConfigCorners.hpp"
+ #include "../types/LuaConfigString.hpp"
+ #include "../types/LuaConfigVec2.hpp"
+ #include "../types/LuaConfigExpressionVec2.hpp"
+@@ -19,6 +20,7 @@
+ #include "../../../desktop/rule/windowRule/WindowRuleEffectContainer.hpp"
+ #include "../../../keybinds/Manager.hpp"
+ #include "../../shared/actions/ConfigActions.hpp"
++#include "../../shared/rounding/Rounding.hpp"
+ 
+ #include <functional>
+ #include <optional>
+@@ -65,7 +67,7 @@ namespace Config::Lua::Bindings::Internal {
+         {"content", []() -> ILuaConfigValue* { return new CLuaConfigString(STRVAL_EMPTY); }, WE::WINDOW_RULE_EFFECT_CONTENT},
+         {"no_close_for", []() -> ILuaConfigValue* { return new CLuaConfigInt(0); }, WE::WINDOW_RULE_EFFECT_NOCLOSEFOR},
+         {"scrolling_width", []() -> ILuaConfigValue* { return new CLuaConfigFloat(0.F); }, WE::WINDOW_RULE_EFFECT_SCROLLING_WIDTH},
+-        {"rounding", []() -> ILuaConfigValue* { return new CLuaConfigInt(0, 0, 100); }, WE::WINDOW_RULE_EFFECT_ROUNDING},
++        {"rounding", []() -> ILuaConfigValue* { return new CLuaConfigCorners(0, 0, Rounding::MAX_RADIUS); }, WE::WINDOW_RULE_EFFECT_ROUNDING},
+         {"border_size", []() -> ILuaConfigValue* { return new CLuaConfigInt(0); }, WE::WINDOW_RULE_EFFECT_BORDER_SIZE},
+         {"rounding_power", []() -> ILuaConfigValue* { return new CLuaConfigFloat(2.F, 1.F, 10.F); }, WE::WINDOW_RULE_EFFECT_ROUNDING_POWER},
+         {"scroll_mouse", []() -> ILuaConfigValue* { return new CLuaConfigFloat(1.F, 0.01F, 10.F); }, WE::WINDOW_RULE_EFFECT_SCROLL_MOUSE},
+diff --git a/src/config/lua/types/LuaConfigCorners.cpp b/src/config/lua/types/LuaConfigCorners.cpp
+new file mode 100644
+index 0000000..1c326ac
+--- /dev/null
++++ b/src/config/lua/types/LuaConfigCorners.cpp
+@@ -0,0 +1,113 @@
++#include "LuaConfigCorners.hpp"
++#include "LuaConfigInt.hpp"
++
++#include <algorithm>
++#include <array>
++#include <format>
++#include <string_view>
++
++using namespace Config;
++using namespace Config::Lua;
++
++static constexpr std::array FIELDS = {
++    std::pair{"top_left", &CCornersData::m_topLeft},
++    std::pair{"top_right", &CCornersData::m_topRight},
++    std::pair{"bottom_right", &CCornersData::m_bottomRight},
++    std::pair{"bottom_left", &CCornersData::m_bottomLeft},
++};
++
++CLuaConfigCorners::CLuaConfigCorners(Config::INTEGER def, std::optional<int64_t> min, std::optional<int64_t> max) : m_default(def), m_data(def), m_min(min), m_max(max) {
++    ;
++}
++
++template <typename T>
++static std::string formatOptional(const std::optional<T>& x) {
++    return x.has_value() ? std::format("{}", *x) : "<unlimited>";
++}
++
++SParseError CLuaConfigCorners::parse(lua_State* s) {
++    if (!lua_istable(s, -1)) {
++        // Preserve integer options' scalar acceptance, including booleans.
++        CLuaConfigInt scalar(m_default, m_min, m_max);
++        const auto    error = scalar.parse(s);
++        if (error.errorCode != PARSE_ERROR_OK)
++            return error;
++
++        m_data       = CCornersData(scalar.parsed());
++        m_bSetByUser = true;
++        return {.errorCode = PARSE_ERROR_OK};
++    }
++
++    CCornersData parsed;
++    lua_pushnil(s);
++    while (lua_next(s, -2)) {
++        if (lua_type(s, -2) != LUA_TSTRING) {
++            lua_pop(s, 2);
++            return {.errorCode = PARSE_ERROR_BAD_TYPE, .message = "corners requires named top_left, top_right, bottom_right, bottom_left fields, not a positional list"};
++        }
++
++        size_t                 length = 0;
++        const auto             name   = lua_tolstring(s, -2, &length);
++        const std::string_view field{name, length};
++        const auto             entry = std::ranges::find_if(FIELDS, [field](const auto& item) { return item.first == field; });
++        if (entry == FIELDS.end()) {
++            const auto message = std::format("unknown corners field \"{}\"", field);
++            lua_pop(s, 2);
++            return {.errorCode = PARSE_ERROR_BAD_VALUE, .message = message};
++        }
++
++        int        valid = 0;
++        const auto value = lua_tointegerx(s, -1, &valid);
++        if (!valid) {
++            lua_pop(s, 2);
++            return {.errorCode = PARSE_ERROR_BAD_TYPE, .message = std::format("corners \"{}\" must be an integer", entry->first)};
++        }
++        if ((m_min && value < *m_min) || (m_max && value > *m_max)) {
++            lua_pop(s, 2);
++            return {
++                .errorCode = PARSE_ERROR_OUT_OF_RANGE,
++                .message   = std::format("corners \"{}\" value {} is out of range [{} - {}]", entry->first, value, formatOptional(m_min), formatOptional(m_max)),
++            };
++        }
++
++        parsed.*(entry->second) = value;
++        lua_pop(s, 1);
++    }
++
++    m_data       = parsed;
++    m_bSetByUser = true;
++    return {.errorCode = PARSE_ERROR_OK};
++}
++
++const std::type_info* CLuaConfigCorners::underlying() {
++    return &typeid(decltype(m_data));
++}
++
++const void* CLuaConfigCorners::data() {
++    return sc<IComplexConfigValue*>(&m_data);
++}
++
++std::string CLuaConfigCorners::toString() {
++    return m_data.toString();
++}
++
++void CLuaConfigCorners::push(lua_State* s) {
++    if (m_data.isUniform()) {
++        lua_pushinteger(s, m_data.m_topLeft);
++        return;
++    }
++
++    lua_createtable(s, 0, FIELDS.size());
++    for (const auto& [field, member] : FIELDS) {
++        lua_pushinteger(s, m_data.*member);
++        lua_setfield(s, -2, field);
++    }
++}
++
++void CLuaConfigCorners::reset() {
++    m_data = CCornersData(m_default);
++}
++
++const CCornersData& CLuaConfigCorners::parsed() const {
++    return m_data;
++}
+diff --git a/src/config/lua/types/LuaConfigCorners.hpp b/src/config/lua/types/LuaConfigCorners.hpp
+new file mode 100644
+index 0000000..3d7c1d5
+--- /dev/null
++++ b/src/config/lua/types/LuaConfigCorners.hpp
+@@ -0,0 +1,27 @@
++#pragma once
++
++#include "LuaConfigValue.hpp"
++#include "../../shared/complex/CornersData.hpp"
++
++#include <optional>
++
++namespace Config::Lua {
++    class CLuaConfigCorners : public ILuaConfigValue {
++      public:
++        CLuaConfigCorners(Config::INTEGER def, std::optional<int64_t> min = std::nullopt, std::optional<int64_t> max = std::nullopt);
++
++        SParseError           parse(lua_State* s) override;
++        const std::type_info* underlying() override;
++        const void*           data() override;
++        std::string           toString() override;
++        void                  push(lua_State* s) override;
++        void                  reset() override;
++
++        const CCornersData&   parsed() const;
++
++      private:
++        Config::INTEGER        m_default = 0;
++        CCornersData           m_data;
++        std::optional<int64_t> m_min, m_max;
++    };
++}
+diff --git a/src/config/lua/types/LuaConfigUtils.cpp b/src/config/lua/types/LuaConfigUtils.cpp
+index 22ab7d6..9ac314e 100644
+--- a/src/config/lua/types/LuaConfigUtils.cpp
++++ b/src/config/lua/types/LuaConfigUtils.cpp
+@@ -6,6 +6,7 @@
+ #include "LuaConfigColor.hpp"
+ #include "LuaConfigVec2.hpp"
+ #include "LuaConfigCssGap.hpp"
++#include "LuaConfigCorners.hpp"
+ #include "LuaConfigFontWeight.hpp"
+ #include "LuaConfigGradient.hpp"
+ #include "../../values/types/IntValue.hpp"
+@@ -15,6 +16,7 @@
+ #include "../../values/types/ColorValue.hpp"
+ #include "../../values/types/Vec2Value.hpp"
+ #include "../../values/types/CssGapValue.hpp"
++#include "../../values/types/CornersValue.hpp"
+ #include "../../values/types/FontWeightValue.hpp"
+ #include "../../values/types/GradientValue.hpp"
+ 
+@@ -43,6 +45,8 @@ UP<ILuaConfigValue> Lua::fromGenericValue(SP<Config::Values::IValue> v) {
+         return populate(makeUnique<CLuaConfigColor>(p->defaultVal()));
+     if (auto p = dc<Config::Values::CVec2Value*>(v.get()))
+         return populate(makeUnique<CLuaConfigVec2>(p->defaultVal(), p->validator()));
++    if (auto p = dc<Config::Values::CCornersValue*>(v.get()))
++        return populate(makeUnique<CLuaConfigCorners>(p->defaultVal().m_topLeft, p->m_min, p->m_max));
+     if (auto p = dc<Config::Values::CCssGapValue*>(v.get()))
+         return populate(makeUnique<CLuaConfigCssGap>(p->defaultVal().m_top, p->m_min, p->m_max));
+     if (auto p = dc<Config::Values::CFontWeightValue*>(v.get()))
+diff --git a/src/config/shared/actions/ConfigActions.cpp b/src/config/shared/actions/ConfigActions.cpp
+index 69adc22..72be120 100644
+--- a/src/config/shared/actions/ConfigActions.cpp
++++ b/src/config/shared/actions/ConfigActions.cpp
+@@ -1,5 +1,6 @@
+ #include "ConfigActions.hpp"
+ #include "../parserUtils/ParserUtils.hpp"
++#include "../rounding/Rounding.hpp"
+ #include "../../ConfigManager.hpp"
+ #include "../../../desktop/state/FocusState.hpp"
+ #include "../../../desktop/state/GlobalWindowController.hpp"
+@@ -943,9 +944,17 @@ ActionResult Actions::setProp(const std::string& PROP, const std::string& VAL, s
+             parsePropTrivial(PWINDOW->m_ruleApplicator->idleInhibitMode(), VAL);
+         else if (PROP == "border_size")
+             parsePropTrivial(PWINDOW->m_ruleApplicator->borderSize(), VAL);
+-        else if (PROP == "rounding")
+-            parsePropTrivial(PWINDOW->m_ruleApplicator->rounding(), VAL);
+-        else if (PROP == "rounding_power")
++        else if (PROP == "rounding") {
++            auto& rounding = PWINDOW->m_ruleApplicator->rounding();
++            if (VAL == "unset")
++                rounding.unset(Desktop::Types::PRIORITY_SET_PROP);
++            else {
++                const auto value = Rounding::parseProp(VAL, PWINDOW->m_ruleApplicator->roundingValue());
++                if (!value)
++                    return actionError(value.error(), eActionErrorLevel::ERROR, eActionErrorCode::INVALID_ARGUMENT);
++                rounding.set(*value, Desktop::Types::PRIORITY_SET_PROP);
++            }
++        } else if (PROP == "rounding_power")
+             parsePropTrivial(PWINDOW->m_ruleApplicator->roundingPower(), VAL);
+         else if (PROP == "scroll_mouse")
+             parsePropTrivial(PWINDOW->m_ruleApplicator->scrollMouse(), VAL);
+diff --git a/src/config/shared/complex/ComplexDataType.hpp b/src/config/shared/complex/ComplexDataType.hpp
+index cc83bee..02afd2d 100644
+--- a/src/config/shared/complex/ComplexDataType.hpp
++++ b/src/config/shared/complex/ComplexDataType.hpp
+@@ -9,6 +9,7 @@ namespace Config {
+         CVD_TYPE_GRADIENT    = 0,
+         CVD_TYPE_CSS_VALUE   = 1,
+         CVD_TYPE_FONT_WEIGHT = 2,
++        CVD_TYPE_CORNERS     = 3,
+     };
+ 
+     class IComplexConfigValue {
+@@ -19,4 +20,4 @@ namespace Config {
+ 
+         virtual std::string           toString() const = 0;
+     };
+-}
+\ No newline at end of file
++}
+diff --git a/src/config/shared/complex/CornersData.cpp b/src/config/shared/complex/CornersData.cpp
+new file mode 100644
+index 0000000..2ed1e12
+--- /dev/null
++++ b/src/config/shared/complex/CornersData.cpp
+@@ -0,0 +1,30 @@
++#include "CornersData.hpp"
++
++#include <format>
++
++using namespace Config;
++
++CCornersData::CCornersData(int64_t all) : CCornersData(all, all, all, all) {
++    ;
++}
++
++CCornersData::CCornersData(int64_t topLeft, int64_t topRight, int64_t bottomRight, int64_t bottomLeft) :
++    m_topLeft(topLeft), m_topRight(topRight), m_bottomRight(bottomRight), m_bottomLeft(bottomLeft) {
++    ;
++}
++
++eConfigValueDataTypes CCornersData::getDataType() {
++    return CVD_TYPE_CORNERS;
++}
++
++bool CCornersData::isUniform() const {
++    return m_topLeft == m_topRight && m_topLeft == m_bottomRight && m_topLeft == m_bottomLeft;
++}
++
++std::string CCornersData::toString() const {
++    return isUniform() ? std::to_string(m_topLeft) : std::format("{} {} {} {}", m_topLeft, m_topRight, m_bottomRight, m_bottomLeft);
++}
++
++std::string CCornersData::toJson() const {
++    return isUniform() ? std::to_string(m_topLeft) : std::format("[{},{},{},{}]", m_topLeft, m_topRight, m_bottomRight, m_bottomLeft);
++}
+diff --git a/src/config/shared/complex/CornersData.hpp b/src/config/shared/complex/CornersData.hpp
+new file mode 100644
+index 0000000..578900d
+--- /dev/null
++++ b/src/config/shared/complex/CornersData.hpp
+@@ -0,0 +1,18 @@
++#pragma once
++
++#include "ComplexDataType.hpp"
++
++namespace Config {
++    class CCornersData : public IComplexConfigValue {
++      public:
++        CCornersData(int64_t all = 0);
++        CCornersData(int64_t topLeft, int64_t topRight, int64_t bottomRight, int64_t bottomLeft);
++
++        int64_t               m_topLeft = 0, m_topRight = 0, m_bottomRight = 0, m_bottomLeft = 0;
++
++        eConfigValueDataTypes getDataType() override;
++        bool                  isUniform() const;
++        std::string           toString() const override;
++        std::string           toJson() const;
++    };
++}
+diff --git a/src/config/shared/rounding/Rounding.cpp b/src/config/shared/rounding/Rounding.cpp
+new file mode 100644
+index 0000000..4336413
+--- /dev/null
++++ b/src/config/shared/rounding/Rounding.cpp
+@@ -0,0 +1,70 @@
++#include "Rounding.hpp"
++#include "../complex/CornersData.hpp"
++
++#include <hyprutils/string/Numeric.hpp>
++#include <hyprutils/string/VarList2.hpp>
++#include <array>
++#include <algorithm>
++#include <format>
++
++using namespace Config;
++using namespace Hyprutils::String;
++
++static std::expected<int64_t, std::string> parseComponent(std::string_view raw) {
++    if (raw.starts_with('+') && !raw.starts_with("+-"))
++        raw.remove_prefix(1);
++
++    const auto value = strToNumber<int64_t>(raw);
++    if (!value)
++        return std::unexpected(std::format("invalid rounding integer \"{}\"", raw));
++    return *value;
++}
++
++std::expected<CCornersData, std::string> Rounding::parse(std::string_view raw, std::optional<int64_t> max) {
++    const CVarList2 tokens(raw, 0, 's', true);
++    if (tokens.size() < 1 || tokens.size() > 4)
++        return std::unexpected("rounding requires one to four integers");
++
++    std::array<int64_t, 4> values = {};
++    for (size_t i = 0; i < tokens.size(); ++i) {
++        const auto value = parseComponent(tokens[i]);
++        if (!value)
++            return std::unexpected(value.error());
++
++        if (*value < 0)
++            return std::unexpected("rounding must be non-negative");
++
++        if (max && *value > *max)
++            return std::unexpected(std::format("rounding must be at most {}", *max));
++
++        values[i] = *value;
++    }
++
++    switch (tokens.size()) {
++        case 1: return CCornersData(values[0]);
++        case 2: return CCornersData(values[0], values[1], values[0], values[1]);
++        case 3: return CCornersData(values[0], values[1], values[2], values[1]);
++        default: return CCornersData(values[0], values[1], values[2], values[3]);
++    }
++}
++
++std::expected<CCornersData, std::string> Rounding::parseProp(std::string_view raw, const CCornersData& current) {
++    const CVarList2 tokens(raw, 0, 's', true);
++    if (tokens.size() == 0 || tokens[0] != "relative")
++        return parse(raw, MAX_RADIUS);
++
++    if (tokens.size() != 2)
++        return std::unexpected("relative rounding requires one integer delta");
++
++    const auto delta = parseComponent(tokens[1]);
++    if (!delta)
++        return std::unexpected(delta.error());
++
++    // clamping both sides first keeps the sum from overflowing
++    const auto step   = std::clamp<int64_t>(*delta, -MAX_RADIUS, MAX_RADIUS);
++    std::array values = {current.m_topLeft, current.m_topRight, current.m_bottomRight, current.m_bottomLeft};
++    for (auto& component : values)
++        component = std::clamp<int64_t>(std::min(component, MAX_RADIUS) + step, 0, MAX_RADIUS);
++
++    return CCornersData(values[0], values[1], values[2], values[3]);
++}
+diff --git a/src/config/shared/rounding/Rounding.hpp b/src/config/shared/rounding/Rounding.hpp
+new file mode 100644
+index 0000000..b487c40
+--- /dev/null
++++ b/src/config/shared/rounding/Rounding.hpp
+@@ -0,0 +1,19 @@
++#pragma once
++
++#include <cstdint>
++#include <expected>
++#include <optional>
++#include <string>
++#include <string_view>
++
++namespace Config {
++    class CCornersData;
++
++    // Raw radii are clockwise from top-left, before power or geometry limits.
++    namespace Rounding {
++        constexpr int64_t                        MAX_RADIUS = 100;
++
++        std::expected<CCornersData, std::string> parse(std::string_view raw, std::optional<int64_t> max = std::nullopt);
++        std::expected<CCornersData, std::string> parseProp(std::string_view raw, const CCornersData& current);
++    }
++}
+diff --git a/src/config/values/ConfigValues.cpp b/src/config/values/ConfigValues.cpp
+index deabc8a..c8dbfc4 100644
+--- a/src/config/values/ConfigValues.cpp
++++ b/src/config/values/ConfigValues.cpp
+@@ -1,5 +1,6 @@
+ #include "ConfigValues.hpp"
+ #include "config/shared/Types.hpp"
++#include "../shared/rounding/Rounding.hpp"
+ 
+ using namespace Config;
+ using namespace Config::Values;
+@@ -69,6 +70,12 @@ static std::string jsonify(SP<IValue> v) {
+             x->name(), x->description(), x->defaultVal(), x->value(), opt(x->m_min), opt(x->m_max));
+     }
+ 
++    if (auto x = dc<CCornersValue*>(v.get()); x) {
++        const auto serialize = [](const CCornersData& value) { return value.isUniform() ? value.toString() : std::format("\"{}\"", value.toString()); };
++        return std::format(R"({{"name": "{}", "description": "{}", "default": {}, "current": {}, "min": {}, "max": {}, "map": null}},)", x->name(), x->description(),
++                           serialize(x->defaultVal()), serialize(x->value()), opt(x->m_min), opt(x->m_max));
++    }
++
+     if (auto x = dc<CCssGapValue*>(v.get()); x) {
+         return std::format(
+             R"#(
+@@ -198,8 +205,8 @@ std::vector<SP<IValue>> Values::getConfigValues() {
+          * decoration:
+          */
+ 
+-        MS<Int>("decoration:rounding", "rounded corners' radius (in layout px)", 0,
+-                {.min = 0, .max = 100, .refresh = Supplementary::REFRESH_WINDOW_STATES | Supplementary::REFRESH_BLUR_FB}),
++        MS<Corners>("decoration:rounding", "rounded corners' radii (in layout px), as a number or top_left/top_right/bottom_right/bottom_left fields", 0,
++                    {.min = 0, .max = Rounding::MAX_RADIUS, .refresh = Supplementary::REFRESH_WINDOW_STATES | Supplementary::REFRESH_BLUR_FB}),
+         MS<Float>("decoration:rounding_power", "rounding power of corners (2 is a circle)", 2,
+                   {.min = 1, .max = 10, .refresh = Supplementary::REFRESH_WINDOW_STATES | Supplementary::REFRESH_BLUR_FB}),
+         MS<Float>("decoration:active_opacity", "opacity of active windows.", 1, {.min = 0, .max = 1, .refresh = Supplementary::REFRESH_WINDOW_STATES}),
+diff --git a/src/config/values/ConfigValues.hpp b/src/config/values/ConfigValues.hpp
+index e6dbc71..366e3f0 100644
+--- a/src/config/values/ConfigValues.hpp
++++ b/src/config/values/ConfigValues.hpp
+@@ -12,6 +12,7 @@
+ #include "./types/IValue.hpp"
+ #include "./types/BoolValue.hpp"
+ #include "./types/ColorValue.hpp"
++#include "./types/CornersValue.hpp"
+ #include "./types/CssGapValue.hpp"
+ #include "./types/FloatValue.hpp"
+ #include "./types/FontWeightValue.hpp"
+@@ -62,6 +63,7 @@ namespace Config::Values {
+ 
+     using Bool       = CBoolValue;
+     using Color      = CColorValue;
++    using Corners    = CCornersValue;
+     using CssGap     = CCssGapValue;
+     using Float      = CFloatValue;
+     using FontWeight = CFontWeightValue;
+@@ -83,6 +85,11 @@ namespace Config::Values {
+         using type = SColorValueOptions;
+     };
+ 
++    template <>
++    struct SValueOptions<CCornersValue> {
++        using type = SCornersValueOptions;
++    };
++
+     template <>
+     struct SValueOptions<CCssGapValue> {
+         using type = SCssGapValueOptions;
+diff --git a/src/config/values/types/CornersValue.cpp b/src/config/values/types/CornersValue.cpp
+new file mode 100644
+index 0000000..9cf3e79
+--- /dev/null
++++ b/src/config/values/types/CornersValue.cpp
+@@ -0,0 +1,28 @@
++#include "CornersValue.hpp"
++
++using namespace Config::Values;
++
++CCornersValue::CCornersValue(const char* name, const char* description, Config::INTEGER def, SCornersValueOptions&& options) :
++    IValue(options.refresh, options.deprecationNotice), m_min(options.min), m_max(options.max), m_default(def) {
++    m_name        = name;
++    m_description = description;
++}
++
++const std::type_info* CCornersValue::underlying() const {
++    return &typeid(decltype(m_default));
++}
++
++void CCornersValue::commence() {
++    m_val = CConfigValue<Config::IComplexConfigValue>(m_name);
++}
++
++const Config::CCornersData& CCornersValue::value() const {
++    if (!m_val.good())
++        return m_default;
++
++    return *dc<Config::CCornersData*>(m_val.ptr());
++}
++
++const Config::CCornersData& CCornersValue::defaultVal() const {
++    return m_default;
++}
+diff --git a/src/config/values/types/CornersValue.hpp b/src/config/values/types/CornersValue.hpp
+new file mode 100644
+index 0000000..e509c65
+--- /dev/null
++++ b/src/config/values/types/CornersValue.hpp
+@@ -0,0 +1,33 @@
++#pragma once
++
++#include "IValue.hpp"
++#include "../../ConfigValue.hpp"
++#include "../../shared/complex/CornersData.hpp"
++
++#include <optional>
++
++namespace Config::Values {
++    struct SCornersValueOptions {
++        std::optional<int64_t>         min               = std::nullopt;
++        std::optional<int64_t>         max               = std::nullopt;
++        Supplementary::PropRefreshBits refresh           = 0;
++        const char*                    deprecationNotice = nullptr;
++    };
++
++    class CCornersValue : public IValue {
++      public:
++        CCornersValue(const char* name, const char* description, Config::INTEGER def, SCornersValueOptions&& options = {});
++
++        const std::type_info*        underlying() const override;
++        void                         commence() override;
++
++        const CCornersData&          value() const;
++        const CCornersData&          defaultVal() const;
++
++        const std::optional<int64_t> m_min, m_max;
++
++      private:
++        CConfigValue<IComplexConfigValue> m_val;
++        CCornersData                      m_default;
++    };
++}
+diff --git a/src/desktop/rule/windowRule/WindowRule.cpp b/src/desktop/rule/windowRule/WindowRule.cpp
+index 805d407..21f4215 100644
+--- a/src/desktop/rule/windowRule/WindowRule.cpp
++++ b/src/desktop/rule/windowRule/WindowRule.cpp
+@@ -9,6 +9,7 @@
+ #include "../../../desktop/state/FocusState.hpp"
+ #include "../../../protocols/types/ContentType.hpp"
+ #include "../../../config/shared/parserUtils/ParserUtils.hpp"
++#include "../../../config/shared/rounding/Rounding.hpp"
+ #include "../../../desktop/view/Group.hpp"
+ 
+ #include <hyprutils/string/Numeric.hpp>
+@@ -310,11 +311,9 @@ static std::expected<WindowRuleEffectValue, std::string> parseWindowRuleEffect(C
+         }
+ 
+         case WINDOW_RULE_EFFECT_ROUNDING: {
+-            auto parsed = parseInt(EFFECT_NAME, raw);
++            auto parsed = Config::Rounding::parse(raw);
+             if (!parsed)
+-                return std::unexpected(parsed.error());
+-            if (*parsed < 0)
+-                return std::unexpected(std::format("{} rule \"{}\" must be non-negative", EFFECT_NAME, raw));
++                return std::unexpected(std::format("{} rule \"{}\" failed with: {}", EFFECT_NAME, raw, parsed.error()));
+             return *parsed;
+         }
+ 
+diff --git a/src/desktop/rule/windowRule/WindowRule.hpp b/src/desktop/rule/windowRule/WindowRule.hpp
+index f1ea00d..8c7e9a5 100644
+--- a/src/desktop/rule/windowRule/WindowRule.hpp
++++ b/src/desktop/rule/windowRule/WindowRule.hpp
+@@ -5,6 +5,7 @@
+ #include "../../types/OverridableVar.hpp"
+ #include "WindowRuleEffectContainer.hpp"
+ #include "../../../config/shared/complex/ComplexDataTypes.hpp"
++#include "../../../config/shared/complex/CornersData.hpp"
+ #include "../../../helpers/math/Expression.hpp"
+ #include "../../../helpers/math/Math.hpp"
+ 
+@@ -31,8 +32,8 @@ namespace Desktop::Rule {
+         std::optional<Config::CGradientValueData> inactive;
+     };
+ 
+-    using WindowRuleEffectValue =
+-        std::variant<std::monostate, bool, int64_t, float, std::string, std::vector<std::string>, SFullscreenStateRule, SOpacityRule, SBorderColorRule, Math::SExpressionVec2>;
++    using WindowRuleEffectValue = std::variant<std::monostate, bool, int64_t, float, std::string, std::vector<std::string>, SFullscreenStateRule, SOpacityRule, SBorderColorRule,
++                                               Math::SExpressionVec2, Config::CCornersData>;
+ 
+     struct SWindowRuleEffect {
+         using storageType = CWindowRuleEffectContainer::storageType;
+diff --git a/src/desktop/rule/windowRule/WindowRuleApplicator.cpp b/src/desktop/rule/windowRule/WindowRuleApplicator.cpp
+index b198ae4..af3c02a 100644
+--- a/src/desktop/rule/windowRule/WindowRuleApplicator.cpp
++++ b/src/desktop/rule/windowRule/WindowRuleApplicator.cpp
+@@ -36,6 +36,11 @@ CWindowRuleApplicator::CWindowRuleApplicator(PHLWINDOW w) : m_window(w) {
+     ;
+ }
+ 
++Config::CCornersData CWindowRuleApplicator::roundingValue() const {
++    static auto PROUNDING = CConfigValue<Config::IComplexConfigValue>("decoration:rounding");
++    return m_rounding.first.valueOr(*sc<Config::CCornersData*>(PROUNDING.ptr()));
++}
++
+ std::unordered_set<CWindowRuleEffectContainer::storageType> CWindowRuleApplicator::resetProps(std::underlying_type_t<eRuleProperty> props, Types::eOverridePriority prio) {
+     std::unordered_set<CWindowRuleEffectContainer::storageType> effectsNuked;
+ 
+@@ -137,7 +142,7 @@ CWindowRuleApplicator::SRuleResult CWindowRuleApplicator::applyDynamicRule(const
+                 break;
+             }
+             case WINDOW_RULE_EFFECT_ROUNDING: {
+-                m_rounding.first.set(std::get<int64_t>(value), Types::PRIORITY_WINDOW_RULE);
++                m_rounding.first.set(std::get<Config::CCornersData>(value), Types::PRIORITY_WINDOW_RULE);
+                 m_rounding.second |= rule->getPropertiesMask();
+                 break;
+             }
+diff --git a/src/desktop/rule/windowRule/WindowRuleApplicator.hpp b/src/desktop/rule/windowRule/WindowRuleApplicator.hpp
+index ed97315..b45f7b9 100644
+--- a/src/desktop/rule/windowRule/WindowRuleApplicator.hpp
++++ b/src/desktop/rule/windowRule/WindowRuleApplicator.hpp
+@@ -11,6 +11,7 @@
+ #include "../../../helpers/math/Expression.hpp"
+ #include "../../../helpers/TagKeeper.hpp"
+ #include "../../../config/shared/complex/ComplexDataTypes.hpp"
++#include "../../../config/shared/complex/CornersData.hpp"
+ 
+ namespace Desktop::Rule {
+     class CWindowRule;
+@@ -36,6 +37,7 @@ namespace Desktop::Rule {
+                                                                                Types::eOverridePriority              prio = Types::PRIORITY_WINDOW_RULE);
+         bool                                                        readStaticRules(bool preRead = false);
+         void                                                        recheckStaticRules();
++        Config::CCornersData                                        roundingValue() const;
+ 
+         // static props
+         struct {
+@@ -125,7 +127,7 @@ namespace Desktop::Rule {
+         DEFINE_PROP(int, idleInhibitMode, false, WINDOW_RULE_EFFECT_IDLE_INHIBIT)
+ 
+         DEFINE_PROP(Config::INTEGER, borderSize, {std::string("general:border_size") COMMA sc<Config::INTEGER>(0) COMMA std::nullopt}, WINDOW_RULE_EFFECT_BORDER_SIZE)
+-        DEFINE_PROP(Config::INTEGER, rounding, {std::string("decoration:rounding") COMMA sc<Config::INTEGER>(0) COMMA std::nullopt}, WINDOW_RULE_EFFECT_ROUNDING)
++        DEFINE_PROP(Config::CCornersData, rounding, {}, WINDOW_RULE_EFFECT_ROUNDING)
+         DEFINE_PROP(Config::INTEGER, tonemap, 1, WINDOW_RULE_EFFECT_TONEMAP)
+ 
+         DEFINE_PROP(Config::FLOAT, roundingPower, {std::string("decoration:rounding_power")}, WINDOW_RULE_EFFECT_ROUNDING_POWER)
+diff --git a/src/desktop/state/Fadeout.hpp b/src/desktop/state/Fadeout.hpp
+index 2144cf9..65c4fb5 100644
+--- a/src/desktop/state/Fadeout.hpp
++++ b/src/desktop/state/Fadeout.hpp
+@@ -3,6 +3,7 @@
+ #include "../DesktopTypes.hpp"
+ #include "../view/types/GeometricAnimated.hpp"
+ #include "../../helpers/AnimatedVariable.hpp"
++#include "../../helpers/math/CornerRadii.hpp"
+ #include "../../helpers/time/Time.hpp"
+ 
+ #include <optional>
+@@ -41,11 +42,11 @@ namespace Desktop {
+     };
+ 
+     struct SFadeoutPreBlur {
+-        CBox  box;
+-        int   round         = 0;
+-        float roundingPower = 2.F;
+-        bool  xray          = false;
+-        float alpha         = 1.F;
++        CBox               box;
++        Math::SCornerRadii round;
++        float              roundingPower = 2.F;
++        bool               xray          = false;
++        float              alpha         = 1.F;
+     };
+ 
+     struct SFadeoutTextureBlur {
+diff --git a/src/desktop/state/WindowFadeout.cpp b/src/desktop/state/WindowFadeout.cpp
+index b5e387f..05e5a0d 100644
+--- a/src/desktop/state/WindowFadeout.cpp
++++ b/src/desktop/state/WindowFadeout.cpp
+@@ -152,7 +152,7 @@ SFadeoutRenderEffects CWindowFadeout::effects() const {
+     if (m_blur && MONITOR) {
+         effects.preBlur = SFadeoutPreBlur{
+             .box           = CBox{m_realPosition->value(), m_realSize->value()}.translate(-MONITOR->m_position).scale(MONITOR->m_scale).round(),
+-            .round         = m_rounding,
++            .round         = m_rounding * MONITOR->m_scale,
+             .roundingPower = m_roundingPower,
+             .xray          = m_blurXray,
+             .alpha         = std::sqrt(std::max(alpha(), 0.F)),
+diff --git a/src/desktop/state/WindowFadeout.hpp b/src/desktop/state/WindowFadeout.hpp
+index 8ec69a3..2ef004f 100644
+--- a/src/desktop/state/WindowFadeout.hpp
++++ b/src/desktop/state/WindowFadeout.hpp
+@@ -27,7 +27,7 @@ namespace Desktop {
+ 
+         bool              m_blur          = false;
+         bool              m_blurXray      = false;
+-        int               m_rounding      = 0;
++        Math::SCornerRadii m_rounding;
+         float             m_roundingPower = 2.F;
+     };
+ }
+diff --git a/src/desktop/view/window/Window.cpp b/src/desktop/view/window/Window.cpp
+index 0c96988..da2011c 100644
+--- a/src/desktop/view/window/Window.cpp
++++ b/src/desktop/view/window/Window.cpp
+@@ -698,7 +698,7 @@ void CWindow::updateWindowData(const Config::CWorkspaceRule& workspaceRule) {
+     else
+         m_ruleApplicator->borderSize().matchOptional(std::nullopt, Desktop::Types::PRIORITY_WORKSPACE_RULE);
+     m_ruleApplicator->decorate().matchOptional(workspaceRule.m_decorate, Desktop::Types::PRIORITY_WORKSPACE_RULE);
+-    m_ruleApplicator->rounding().matchOptional(workspaceRule.m_noRounding.value_or(false) ? std::optional<Config::INTEGER>(0) : std::nullopt,
++    m_ruleApplicator->rounding().matchOptional(workspaceRule.m_noRounding.value_or(false) ? std::optional<Config::CCornersData>(0) : std::nullopt,
+                                                Desktop::Types::PRIORITY_WORKSPACE_RULE);
+     m_ruleApplicator->noShadow().matchOptional(workspaceRule.m_noShadow, Desktop::Types::PRIORITY_WORKSPACE_RULE);
+ 
+diff --git a/src/desktop/view/window/WindowCornerGeometry.cpp b/src/desktop/view/window/WindowCornerGeometry.cpp
+new file mode 100644
+index 0000000..7597196
+--- /dev/null
++++ b/src/desktop/view/window/WindowCornerGeometry.cpp
+@@ -0,0 +1,13 @@
++#include "WindowCornerGeometry.hpp"
++
++Math::SCornerRadii Desktop::View::effectiveWindowRounding(const Math::SCornerRadii& rawRadii, float power, const Hyprutils::Math::Vector2D& currentSize) {
++    // Make perceived roundness consistent, then constrain it to the current geometry.
++    return (rawRadii * (power / 2.F)).clamped(currentSize);
++}
++
++bool Desktop::View::isInWindowCorner(const Hyprutils::Math::Vector2D& point, const Hyprutils::Math::Vector2D& size, const Math::SCornerRadii& radii, float power, int borderSize) {
++    if (borderSize >= radii.at(point, size))
++        return false;
++
++    return Math::isInRoundedCorner(point, size, radii, power);
++}
+diff --git a/src/desktop/view/window/WindowCornerGeometry.hpp b/src/desktop/view/window/WindowCornerGeometry.hpp
+new file mode 100644
+index 0000000..099e4c1
+--- /dev/null
++++ b/src/desktop/view/window/WindowCornerGeometry.hpp
+@@ -0,0 +1,8 @@
++#pragma once
++
++#include "../../../helpers/math/CornerRadii.hpp"
++
++namespace Desktop::View {
++    Math::SCornerRadii effectiveWindowRounding(const Math::SCornerRadii& rawRadii, float power, const Hyprutils::Math::Vector2D& currentSize);
++    bool isInWindowCorner(const Hyprutils::Math::Vector2D& point, const Hyprutils::Math::Vector2D& size, const Math::SCornerRadii& radii, float power, int borderSize);
++}
+diff --git a/src/desktop/view/window/WindowPresentation.cpp b/src/desktop/view/window/WindowPresentation.cpp
+index 984fb05..6fa63b8 100644
+--- a/src/desktop/view/window/WindowPresentation.cpp
++++ b/src/desktop/view/window/WindowPresentation.cpp
+@@ -1,4 +1,5 @@
+ #include "WindowPresentation.hpp"
++#include "WindowCornerGeometry.hpp"
+ 
+ #include "Window.hpp"
+ #include "../../../animation/AnimationManager.hpp"
+@@ -282,14 +283,13 @@ Render::SWindowPresentationState CWindowPresentation::renderPresentationState(co
+     };
+ }
+ 
+-float CWindowPresentation::rounding() {
+-    static auto PROUNDING      = CConfigValue<Config::INTEGER>("decoration:rounding");
+-    static auto PROUNDINGPOWER = CConfigValue<Config::FLOAT>("decoration:rounding_power");
++Math::SCornerRadii CWindowPresentation::rounding() {
++    static auto              PROUNDINGPOWER = CConfigValue<Config::FLOAT>("decoration:rounding_power");
+ 
+-    float       roundingPower = m_window.m_ruleApplicator->roundingPower().valueOr(*PROUNDINGPOWER);
+-    float       rounding      = m_window.m_ruleApplicator->rounding().valueOr(*PROUNDING) * (roundingPower / 2.0); /* Make perceived roundness consistent. */
++    const float              ROUNDINGPOWER = m_window.m_ruleApplicator->roundingPower().valueOr(*PROUNDINGPOWER);
++    const Math::SCornerRadii ROUNDING{m_window.m_ruleApplicator->roundingValue()};
+ 
+-    return rounding;
++    return effectiveWindowRounding(ROUNDING, ROUNDINGPOWER, m_window.size(IGeometric::GEOMETRIC_CURRENT));
+ }
+ 
+ float CWindowPresentation::roundingPower() {
+@@ -301,29 +301,9 @@ float CWindowPresentation::roundingPower() {
+ // Check if the point is hidden under a rounded corner. The point is assumed to
+ // be within the real window box; behavior outside it is undefined.
+ bool CWindowPresentation::isInCurvedCorner(double x, double y) {
+-    const int ROUNDING      = rounding();
+-    const int ROUNDINGPOWER = roundingPower();
+-    if (borderSize() >= ROUNDING)
+-        return false;
+-
+-    // (x0, y0), (x0, y1), ... are the center point of rounding at each corner
+     const auto POSITION = m_window.position(IGeometric::GEOMETRIC_CURRENT);
+     const auto SIZE     = m_window.size(IGeometric::GEOMETRIC_CURRENT);
+-    double     x0       = POSITION.x + ROUNDING;
+-    double     y0       = POSITION.y + ROUNDING;
+-    double     x1       = POSITION.x + SIZE.x - ROUNDING;
+-    double     y1       = POSITION.y + SIZE.y - ROUNDING;
+-
+-    if (x < x0 && y < y0)
+-        return std::pow(x0 - x, ROUNDINGPOWER) + std::pow(y0 - y, ROUNDINGPOWER) > std::pow(sc<double>(ROUNDING), ROUNDINGPOWER);
+-    if (x > x1 && y < y0)
+-        return std::pow(x - x1, ROUNDINGPOWER) + std::pow(y0 - y, ROUNDINGPOWER) > std::pow(sc<double>(ROUNDING), ROUNDINGPOWER);
+-    if (x < x0 && y > y1)
+-        return std::pow(x0 - x, ROUNDINGPOWER) + std::pow(y - y1, ROUNDINGPOWER) > std::pow(sc<double>(ROUNDING), ROUNDINGPOWER);
+-    if (x > x1 && y > y1)
+-        return std::pow(x - x1, ROUNDINGPOWER) + std::pow(y - y1, ROUNDINGPOWER) > std::pow(sc<double>(ROUNDING), ROUNDINGPOWER);
+-
+-    return false;
++    return isInWindowCorner(Vector2D{x, y} - POSITION, SIZE, rounding(), roundingPower(), borderSize());
+ }
+ 
+ bool CWindowPresentation::visibleOnMonitor(PHLMONITOR monitor) {
+diff --git a/src/desktop/view/window/WindowPresentation.hpp b/src/desktop/view/window/WindowPresentation.hpp
+index c0db455..c40f2af 100644
+--- a/src/desktop/view/window/WindowPresentation.hpp
++++ b/src/desktop/view/window/WindowPresentation.hpp
+@@ -5,6 +5,7 @@
+ #include <vector>
+ 
+ #include "../../../helpers/AnimatedVariable.hpp"
++#include "../../../helpers/math/CornerRadii.hpp"
+ #include "../../../render/decorations/IHyprWindowDecoration.hpp"
+ #include "../../types/MultiAnimatedVariable.hpp"
+ #include "../animationControllers/WindowAnimationController.hpp"
+@@ -65,7 +66,7 @@ namespace Desktop::View {
+         Render::SWindowRenderPresentation                 renderPresentation() const;
+         Render::SWindowRenderPresentation                 renderPresentation(Render::eSceneMode mode) const;
+         Render::SWindowRenderPresentation                 renderPresentation(const SP<Workspace::CWorkspacePresentable>& presentation) const;
+-        float                                             rounding();
++        Math::SCornerRadii                                rounding();
+         float                                             roundingPower();
+         bool                                              isInCurvedCorner(double x, double y);
+         bool                                              visibleOnMonitor(PHLMONITOR monitor);
+diff --git a/src/helpers/math/CornerRadii.cpp b/src/helpers/math/CornerRadii.cpp
+new file mode 100644
+index 0000000..6fe0d7e
+--- /dev/null
++++ b/src/helpers/math/CornerRadii.cpp
+@@ -0,0 +1,73 @@
++#include "CornerRadii.hpp"
++
++#include "../../config/shared/complex/CornersData.hpp"
++#include <hyprutils/math/Vector2D.hpp>
++#include <hyprutils/memory/Casts.hpp>
++
++#include <algorithm>
++#include <cmath>
++
++using namespace Math;
++using Hyprutils::Math::Vector2D;
++using Hyprutils::Memory::sc;
++
++SCornerRadii::SCornerRadii(float radius) : SCornerRadii(radius, radius, radius, radius) {
++    ;
++}
++
++SCornerRadii::SCornerRadii(float tl, float tr, float br, float bl) : topLeft(tl), topRight(tr), bottomRight(br), bottomLeft(bl) {
++    ;
++}
++
++SCornerRadii::SCornerRadii(const Config::CCornersData& value) : SCornerRadii(value.m_topLeft, value.m_topRight, value.m_bottomRight, value.m_bottomLeft) {
++    ;
++}
++
++SCornerRadii SCornerRadii::operator*(float scale) const {
++    return {topLeft * scale, topRight * scale, bottomRight * scale, bottomLeft * scale};
++}
++
++SCornerRadii SCornerRadii::operator/(float scale) const {
++    return *this * (1.F / scale);
++}
++
++float SCornerRadii::max() const {
++    return std::max({topLeft, topRight, bottomRight, bottomLeft});
++}
++
++bool SCornerRadii::isRounded() const {
++    return max() > 0.F;
++}
++
++SCornerRadii SCornerRadii::clamped(const Vector2D& size) const {
++    const float LIMIT = std::max(0.F, sc<float>(std::min(size.x, size.y) * 0.5));
++    return {std::clamp(topLeft, 0.F, LIMIT), std::clamp(topRight, 0.F, LIMIT), std::clamp(bottomRight, 0.F, LIMIT), std::clamp(bottomLeft, 0.F, LIMIT)};
++}
++
++SCornerRadii SCornerRadii::inset(float amount) const {
++    return expanded(-amount);
++}
++
++SCornerRadii SCornerRadii::expanded(float amount) const {
++    const auto EXPAND = [amount](float radius) { return radius > 0.F ? std::max(radius + amount, 0.F) : 0.F; };
++    return {EXPAND(topLeft), EXPAND(topRight), EXPAND(bottomRight), EXPAND(bottomLeft)};
++}
++
++float SCornerRadii::at(const Vector2D& point, const Vector2D& size) const {
++    if (point.y < size.y * 0.5)
++        return point.x < size.x * 0.5 ? topLeft : topRight;
++
++    return point.x < size.x * 0.5 ? bottomLeft : bottomRight;
++}
++
++bool Math::isInRoundedCorner(const Vector2D& point, const Vector2D& size, const SCornerRadii& radii, float power) {
++    const float RADIUS = radii.at(point, size);
++    if (RADIUS <= 0.F)
++        return false;
++
++    const Vector2D DELTA = {RADIUS - std::min(point.x, size.x - point.x), RADIUS - std::min(point.y, size.y - point.y)};
++    if (DELTA.x <= 0.0 || DELTA.y <= 0.0)
++        return false;
++
++    return std::pow(DELTA.x, power) + std::pow(DELTA.y, power) > std::pow(sc<double>(RADIUS), power);
++}
+diff --git a/src/helpers/math/CornerRadii.hpp b/src/helpers/math/CornerRadii.hpp
+new file mode 100644
+index 0000000..28e5b33
+--- /dev/null
++++ b/src/helpers/math/CornerRadii.hpp
+@@ -0,0 +1,31 @@
++#pragma once
++
++namespace Config {
++    class CCornersData;
++}
++
++namespace Hyprutils::Math {
++    class Vector2D;
++}
++
++namespace Math {
++    struct SCornerRadii {
++        SCornerRadii(float radius = 0.F);
++        SCornerRadii(float topLeft, float topRight, float bottomRight, float bottomLeft);
++        explicit SCornerRadii(const Config::CCornersData& value);
++
++        float        topLeft = 0.F, topRight = 0.F, bottomRight = 0.F, bottomLeft = 0.F;
++
++        bool         operator==(const SCornerRadii&) const = default;
++        SCornerRadii operator*(float scale) const;
++        SCornerRadii operator/(float scale) const;
++        float        max() const;
++        bool         isRounded() const;
++        SCornerRadii clamped(const Hyprutils::Math::Vector2D& size) const;
++        SCornerRadii inset(float amount) const;
++        SCornerRadii expanded(float amount) const;
++        float        at(const Hyprutils::Math::Vector2D& point, const Hyprutils::Math::Vector2D& size) const;
++    };
++
++    bool isInRoundedCorner(const Hyprutils::Math::Vector2D& point, const Hyprutils::Math::Vector2D& size, const SCornerRadii& radii, float power);
++}
+diff --git a/src/ipc/s1/Commands.cpp b/src/ipc/s1/Commands.cpp
+index fb12ee2..3a4ae2a 100644
+--- a/src/ipc/s1/Commands.cpp
++++ b/src/ipc/s1/Commands.cpp
+@@ -30,6 +30,7 @@ using namespace Hyprutils::String;
+ #include <aquamarine/input/Input.hpp>
+ 
+ #include "../../config/shared/complex/ComplexDataTypes.hpp"
++#include "../../config/shared/complex/CornersData.hpp"
+ #include "../../config/lua/ConfigManager.hpp"
+ #include "../../config/ConfigValue.hpp"
+ #include "../../config/shared/parserUtils/ParserUtils.hpp"
+@@ -1702,9 +1703,10 @@ static std::string dispatchGetProp(eHyprCtlOutputFormat format, std::string requ
+         return windowPropToString(PWINDOW->m_ruleApplicator->idleInhibitMode());
+     else if (PROP == "border_size")
+         return windowPropToString(PWINDOW->m_ruleApplicator->borderSize());
+-    else if (PROP == "rounding")
+-        return windowPropToString(PWINDOW->m_ruleApplicator->rounding());
+-    else if (PROP == "rounding_power")
++    else if (PROP == "rounding") {
++        const auto value = PWINDOW->m_ruleApplicator->roundingValue();
++        return FORMNORM ? value.toString() : std::format(R"({{"rounding": {}}})", value.toJson());
++    } else if (PROP == "rounding_power")
+         return windowPropToString(PWINDOW->m_ruleApplicator->roundingPower());
+     else if (PROP == "scroll_mouse")
+         return windowPropToString(PWINDOW->m_ruleApplicator->scrollMouse());
+@@ -1742,6 +1744,19 @@ static std::string dispatchGetOption(eHyprCtlOutputFormat format, std::string re
+     const auto VAL  = VAR.dataptr;
+     const auto TYPE = std::type_index(*VAR.type);
+ 
++    if (TYPE == typeid(Config::CCornersData)) {
++        const auto& value = **rc<Config::CCornersData* const*>(VAL);
++        if (value.isUniform()) {
++            if (format == FORMAT_NORMAL)
++                return std::format("int: {}\nset: {}", value.m_topLeft, *VAR.setByUser);
++            return std::format(R"({{"option": "{}", "int": {}, "set": {} }})", curitem, value.m_topLeft, *VAR.setByUser);
++        }
++
++        if (format == FORMAT_NORMAL)
++            return std::format("corners: {}\nset: {}", value.toString(), *VAR.setByUser);
++        return std::format(R"({{"option": "{}", "corners": "{}", "set": {} }})", curitem, value.toString(), *VAR.setByUser);
++    }
++
+     if (format == FORMAT_NORMAL) {
+         if (TYPE == typeid(Config::INTEGER))
+             return std::format("int: {}\nset: {}", **rc<Config::INTEGER* const*>(VAL), *VAR.setByUser);
+diff --git a/src/managers/input/BorderIconDirection.cpp b/src/managers/input/BorderIconDirection.cpp
+new file mode 100644
+index 0000000..e4426dd
+--- /dev/null
++++ b/src/managers/input/BorderIconDirection.cpp
+@@ -0,0 +1,35 @@
++#include "BorderIconDirection.hpp"
++#include "../../helpers/math/CornerRadii.hpp"
++
++#include <hyprutils/math/Vector2D.hpp>
++#include <hyprutils/memory/Casts.hpp>
++#include <algorithm>
++
++using namespace Hyprutils::Memory;
++
++eBorderIconDirection Input::borderIconDirection(const Hyprutils::Math::Vector2D& point, const Hyprutils::Math::Vector2D& size, const Math::SCornerRadii& rounding, int borderSize) {
++    // Keep the 10 px corner leeway, including for square corners.
++    const auto TOPLEFT     = sc<int>(rounding.topLeft) + borderSize + 10;
++    const auto TOPRIGHT    = sc<int>(rounding.topRight) + borderSize + 10;
++    const auto BOTTOMRIGHT = sc<int>(rounding.bottomRight) + borderSize + 10;
++    const auto BOTTOMLEFT  = sc<int>(rounding.bottomLeft) + borderSize + 10;
++
++    if (point.x < TOPLEFT && point.y < TOPLEFT)
++        return BORDERICON_UP_LEFT;
++    if (point.x > size.x - TOPRIGHT && point.y < TOPRIGHT)
++        return BORDERICON_UP_RIGHT;
++    if (point.y < std::min(TOPLEFT, TOPRIGHT))
++        return BORDERICON_UP;
++    if (point.x < BOTTOMLEFT && point.y > size.y - BOTTOMLEFT)
++        return BORDERICON_DOWN_LEFT;
++    if (point.x > size.x - BOTTOMRIGHT && point.y > size.y - BOTTOMRIGHT)
++        return BORDERICON_DOWN_RIGHT;
++    if (point.y > size.y - std::min(BOTTOMLEFT, BOTTOMRIGHT))
++        return BORDERICON_DOWN;
++    if (point.x < std::min(TOPLEFT, BOTTOMLEFT))
++        return BORDERICON_LEFT;
++    if (point.x > size.x - std::min(TOPRIGHT, BOTTOMRIGHT))
++        return BORDERICON_RIGHT;
++
++    return BORDERICON_NONE;
++}
+diff --git a/src/managers/input/BorderIconDirection.hpp b/src/managers/input/BorderIconDirection.hpp
+new file mode 100644
+index 0000000..1f2ab7c
+--- /dev/null
++++ b/src/managers/input/BorderIconDirection.hpp
+@@ -0,0 +1,27 @@
++#pragma once
++
++#include <cstdint>
++
++namespace Math {
++    struct SCornerRadii;
++}
++
++namespace Hyprutils::Math {
++    class Vector2D;
++}
++
++enum eBorderIconDirection : uint8_t {
++    BORDERICON_NONE = 0,
++    BORDERICON_UP,
++    BORDERICON_DOWN,
++    BORDERICON_LEFT,
++    BORDERICON_RIGHT,
++    BORDERICON_UP_LEFT,
++    BORDERICON_DOWN_LEFT,
++    BORDERICON_UP_RIGHT,
++    BORDERICON_DOWN_RIGHT,
++};
++
++namespace Input {
++    eBorderIconDirection borderIconDirection(const Hyprutils::Math::Vector2D& point, const Hyprutils::Math::Vector2D& size, const Math::SCornerRadii& rounding, int borderSize);
++}
+diff --git a/src/managers/input/InputManager.cpp b/src/managers/input/InputManager.cpp
+index b39f439..8737d03 100644
+--- a/src/managers/input/InputManager.cpp
++++ b/src/managers/input/InputManager.cpp
+@@ -2213,12 +2213,10 @@ void CInputManager::setCursorIconOnBorder(PHLWINDOW w) {
+         return;
+     }
+ 
+-    static auto PEXTENDBORDERGRAB = CConfigValue<Config::INTEGER>("general:extend_border_grab_area");
+-    const int   BORDERSIZE        = w->presentation().borderSize();
+-    const int   ROUNDING          = w->presentation().rounding();
++    static auto          PEXTENDBORDERGRAB = CConfigValue<Config::INTEGER>("general:extend_border_grab_area");
++    const int            BORDERSIZE        = w->presentation().borderSize();
++    const auto           ROUNDING          = w->presentation().rounding();
+ 
+-    // give a small leeway (10 px) for corner icon
+-    const auto           CORNER           = ROUNDING + BORDERSIZE + 10;
+     const auto           mouseCoords      = getMouseCoordsInternal();
+     CBox                 box              = w->getWindowMainSurfaceBox();
+     eBorderIconDirection direction        = BORDERICON_NONE;
+@@ -2245,46 +2243,8 @@ void CInputManager::setCursorIconOnBorder(PHLWINDOW w) {
+ 
+         if (onDeco)
+             direction = BORDERICON_NONE;
+-        else {
+-            if (box.containsPoint(mouseCoords)) {
+-                if (!w->presentation().isInCurvedCorner(mouseCoords.x, mouseCoords.y)) {
+-                    direction = BORDERICON_NONE;
+-                } else {
+-                    if (mouseCoords.y < box.y + CORNER) {
+-                        if (mouseCoords.x < box.x + CORNER)
+-                            direction = BORDERICON_UP_LEFT;
+-                        else
+-                            direction = BORDERICON_UP_RIGHT;
+-                    } else {
+-                        if (mouseCoords.x < box.x + CORNER)
+-                            direction = BORDERICON_DOWN_LEFT;
+-                        else
+-                            direction = BORDERICON_DOWN_RIGHT;
+-                    }
+-                }
+-            } else {
+-                if (mouseCoords.y < box.y + CORNER) {
+-                    if (mouseCoords.x < box.x + CORNER)
+-                        direction = BORDERICON_UP_LEFT;
+-                    else if (mouseCoords.x > box.x + box.width - CORNER)
+-                        direction = BORDERICON_UP_RIGHT;
+-                    else
+-                        direction = BORDERICON_UP;
+-                } else if (mouseCoords.y > box.y + box.height - CORNER) {
+-                    if (mouseCoords.x < box.x + CORNER)
+-                        direction = BORDERICON_DOWN_LEFT;
+-                    else if (mouseCoords.x > box.x + box.width - CORNER)
+-                        direction = BORDERICON_DOWN_RIGHT;
+-                    else
+-                        direction = BORDERICON_DOWN;
+-                } else {
+-                    if (mouseCoords.x < box.x + CORNER)
+-                        direction = BORDERICON_LEFT;
+-                    else if (mouseCoords.x > box.x + box.width - CORNER)
+-                        direction = BORDERICON_RIGHT;
+-                }
+-            }
+-        }
++        else if (!box.containsPoint(mouseCoords) || w->presentation().isInCurvedCorner(mouseCoords.x, mouseCoords.y))
++            direction = Input::borderIconDirection(mouseCoords - box.pos(), box.size(), ROUNDING, BORDERSIZE);
+     }
+ 
+     if (direction == m_borderIconDirection)
+diff --git a/src/managers/input/InputManager.hpp b/src/managers/input/InputManager.hpp
+index 225e286..6fc214b 100644
+--- a/src/managers/input/InputManager.hpp
++++ b/src/managers/input/InputManager.hpp
+@@ -7,6 +7,7 @@
+ #include "../../helpers/time/Timer.hpp"
+ #include "InputMethodRelay.hpp"
+ #include "PointerConstraintController.hpp"
++#include "BorderIconDirection.hpp"
+ #include "../../helpers/signal/Signal.hpp"
+ #include "../../desktop/view/WLSurface.hpp"
+ #include "../../devices/IPointer.hpp"
+@@ -43,18 +44,6 @@ enum eMouseBindMode : int8_t {
+     MBIND_RESIZE_FORCE_RATIO = 3
+ };
+ 
+-enum eBorderIconDirection : uint8_t {
+-    BORDERICON_NONE = 0,
+-    BORDERICON_UP,
+-    BORDERICON_DOWN,
+-    BORDERICON_LEFT,
+-    BORDERICON_RIGHT,
+-    BORDERICON_UP_LEFT,
+-    BORDERICON_DOWN_LEFT,
+-    BORDERICON_UP_RIGHT,
+-    BORDERICON_DOWN_RIGHT,
+-};
+-
+ struct STouchData {
+     struct SConsumedTouch {
+         WP<ITouch> device;
+diff --git a/src/managers/screenshare/ScreenshareFrame.cpp b/src/managers/screenshare/ScreenshareFrame.cpp
+index 67e3381..60fe97e 100644
+--- a/src/managers/screenshare/ScreenshareFrame.cpp
++++ b/src/managers/screenshare/ScreenshareFrame.cpp
+@@ -307,7 +307,7 @@ void CScreenshareFrame::renderMonitor(Render::CRenderContext& ctx) {
+ 
+         // seems like rounding doesn't play well with how we manipulate the box position to render regions causing the window to leak through
+         const auto dontRound     = m_session->m_captureBox.pos() != Vector2D() || Fullscreen::controller()->isFullscreen(w, Fullscreen::FSMODE_FULLSCREEN);
+-        const auto rounding      = dontRound ? 0 : w->presentation().rounding() * PMONITOR->m_scale;
++        const auto rounding      = dontRound ? Math::SCornerRadii{} : w->presentation().rounding() * PMONITOR->m_scale;
+         const auto roundingPower = dontRound ? 2.0f : w->presentation().roundingPower();
+ 
+         g_pHyprRenderer->draw(ctx,
+diff --git a/src/render/ElementRenderer.cpp b/src/render/ElementRenderer.cpp
+index e6ffe0f..bfd4e59 100644
+--- a/src/render/ElementRenderer.cpp
++++ b/src/render/ElementRenderer.cpp
+@@ -308,10 +308,10 @@ void IElementRenderer::drawSurface(CRenderContext& ctx, WP<CSurfacePassElement>
+     if (MISALIGNEDFSV1)
+         m_renderData.useNearestNeighbor = true;
+ 
+-    float rounding      = m_data.rounding;
++    auto  rounding      = m_data.rounding;
+     float roundingPower = m_data.roundingPower;
+ 
+-    rounding -= 1; // to fix a border issue
++    rounding = rounding.inset(1.F); // to fix a border issue
+ 
+     if (m_data.dontRound) {
+         rounding      = 0;
+@@ -320,7 +320,7 @@ void IElementRenderer::drawSurface(CRenderContext& ctx, WP<CSurfacePassElement>
+ 
+     const bool WINDOWOPAQUE =
+         m_data.pWindow && m_data.pWindow->wlSurface()->resource() == m_data.surface ? m_data.pWindow->presentation().opaque(m_data.workspacePresentation) : false;
+-    const bool CANDISABLEBLEND = ALPHA >= 1.f && OVERALL_ALPHA >= 1.f && rounding <= 0 && WINDOWOPAQUE;
++    const bool CANDISABLEBLEND = ALPHA >= 1.f && OVERALL_ALPHA >= 1.f && !rounding.isRounded() && WINDOWOPAQUE;
+ 
+     if (CANDISABLEBLEND)
+         g_pHyprRenderer->blend(false);
+@@ -524,7 +524,7 @@ void IElementRenderer::drawTex(CRenderContext& ctx, WP<CTexPassElement> element,
+                 if (std::abs(shapeBox.rot) < 0.0001F)
+                     shape = SBlurShape{
+                         .box           = shapeBox,
+-                        .radius        = std::max(sc<float>(element->m_data.round), 0.F),
++                        .radius        = element->m_data.round.clamped(shapeBox.size()),
+                         .roundingPower = element->m_data.roundingPower,
+                     };
+             }
+diff --git a/src/render/GLRenderer.cpp b/src/render/GLRenderer.cpp
+index 17d8c38..e63ccdf 100644
+--- a/src/render/GLRenderer.cpp
++++ b/src/render/GLRenderer.cpp
+@@ -338,21 +338,21 @@ void CHyprGLRenderer::blend(bool enabled) {
+     g_pHyprOpenGL->blend(enabled);
+ }
+ 
+-void CHyprGLRenderer::drawShadow(CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& color, float a,
++void CHyprGLRenderer::drawShadow(CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& color, float a,
+                                  const Render::SWindowRenderPresentation& presentation) {
+     g_pHyprOpenGL->renderRoundedShadow(ctx, box, round, roundingPower, range, color, a, presentation);
+ }
+ 
+-void CHyprGLRenderer::drawShadow(CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& grad1,
++void CHyprGLRenderer::drawShadow(CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& grad1,
+                                  const Config::CGradientValueData& grad2, float lerp, float a, const Render::SWindowRenderPresentation& presentation) {
+     g_pHyprOpenGL->renderRoundedShadow(ctx, box, round, roundingPower, range, grad1, grad2, lerp, a, presentation);
+ }
+ 
+-void CHyprGLRenderer::drawGlow(CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& color, float a) {
++void CHyprGLRenderer::drawGlow(CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& color, float a) {
+     g_pHyprOpenGL->renderInnerGlow(ctx, box, round, roundingPower, range, color, 0, a);
+ }
+ 
+-void CHyprGLRenderer::drawGlow(CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& grad1,
++void CHyprGLRenderer::drawGlow(CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& grad1,
+                                const Config::CGradientValueData& grad2, float lerp, float a) {
+     g_pHyprOpenGL->renderInnerGlow(ctx, box, round, roundingPower, range, grad1, grad2, lerp, 0, a);
+ }
+diff --git a/src/render/GLRenderer.hpp b/src/render/GLRenderer.hpp
+index ac00f5b..4c4e1f9 100644
+--- a/src/render/GLRenderer.hpp
++++ b/src/render/GLRenderer.hpp
+@@ -33,14 +33,14 @@ namespace Render::GL {
+         SP<IFramebuffer>        createFB(const std::string& name = "") override;
+         void                    disableScissor() override;
+         void                    blend(bool enabled) override;
+-        void                    drawShadow(CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& color, float a,
+-                                           const Render::SWindowRenderPresentation& presentation) override;
+-        void                    drawShadow(CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& grad1,
+-                                           const Config::CGradientValueData& grad2, float lerp, float a, const Render::SWindowRenderPresentation& presentation) override;
++        void drawShadow(CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& color, float a,
++                        const Render::SWindowRenderPresentation& presentation) override;
++        void drawShadow(CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& grad1,
++                        const Config::CGradientValueData& grad2, float lerp, float a, const Render::SWindowRenderPresentation& presentation) override;
+ 
+-        void                 drawGlow(CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& color, float a) override;
+-        void                 drawGlow(CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& grad1,
+-                                      const Config::CGradientValueData& grad2, float lerp, float a) override;
++        void drawGlow(CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& color, float a) override;
++        void drawGlow(CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& grad1,
++                      const Config::CGradientValueData& grad2, float lerp, float a) override;
+         SP<IFramebuffer>     blurFramebuffer(CRenderContext& ctx, SP<IFramebuffer> source, float strength, const CRegion& originalDamage,
+                                              const Render::SBlurContext& context = {}) override;
+         void                 refreshBlurProvider() override;
+diff --git a/src/render/OpenGL.cpp b/src/render/OpenGL.cpp
+index cb2801c..baf2d8f 100644
+--- a/src/render/OpenGL.cpp
++++ b/src/render/OpenGL.cpp
+@@ -1175,7 +1175,7 @@ void CHyprOpenGLImpl::renderRectWithBlurInternal(CRenderContext& ctx, const CBox
+     if (std::abs(shapeBox.rot) < 0.0001F)
+         shape = SBlurShape{
+             .box           = shapeBox,
+-            .radius        = std::max(sc<float>(data.round), 0.F),
++            .radius        = data.round.clamped(shapeBox.size()),
+             .roundingPower = data.roundingPower,
+         };
+     const bool usePrecomputedBlur = data.xray && !g_pHyprRenderer->blurProviderRequiresLiveBlur();
+@@ -1221,9 +1221,10 @@ void CHyprOpenGLImpl::renderRectWithDamageInternal(CRenderContext& ctx, const CB
+     CBox newBox = box;
+     ctx.m_data.renderModif.applyToBox(newBox);
+ 
++    const auto  ROUNDING = data.round.clamped(newBox.size());
+     const auto& glMatrix = g_pHyprRenderer->projectBoxToTarget(ctx, newBox);
+ 
+-    auto        shader = useShader(getShaderVariant(SH_FRAG_QUAD, (data.round > 0 ? SH_FEAT_ROUNDING : 0) | globalFeatures(ctx)));
++    auto        shader = useShader(getShaderVariant(SH_FRAG_QUAD, (ROUNDING.isRounded() ? SH_FEAT_ROUNDING : 0) | globalFeatures(ctx)));
+     shader->setUniformMatrix3fv(SHADER_PROJ, 1, GL_TRUE, glMatrix.getMatrix());
+ 
+     // premultiply the color as well as we don't work with straight alpha
+@@ -1238,7 +1239,7 @@ void CHyprOpenGLImpl::renderRectWithDamageInternal(CRenderContext& ctx, const CB
+     // Rounded corners
+     shader->setUniformFloat2(SHADER_TOP_LEFT, sc<float>(TOPLEFT.x), sc<float>(TOPLEFT.y));
+     shader->setUniformFloat2(SHADER_FULL_SIZE, sc<float>(FULLSIZE.x), sc<float>(FULLSIZE.y));
+-    shader->setUniformFloat(SHADER_RADIUS, data.round);
++    shader->setUniformFloat4(SHADER_RADIUS, ROUNDING.topLeft, ROUNDING.topRight, ROUNDING.bottomRight, ROUNDING.bottomLeft);
+     shader->setUniformFloat(SHADER_ROUNDING_POWER, data.roundingPower);
+ 
+     glBindVertexArray(shader->getUniformLocation(SHADER_SHADER_VAO));
+@@ -1427,7 +1428,8 @@ WP<CShader> CHyprOpenGLImpl::renderToFBInternal(CRenderContext& ctx, SP<ITexture
+ 
+     auto&              m_renderData = ctx.m_data;
+ 
+-    float              alpha = std::clamp(data.a, 0.f, 1.f);
++    float              alpha    = std::clamp(data.a, 0.f, 1.f);
++    const auto         ROUNDING = data.round.clamped(newBox.size());
+ 
+     WP<CShader>        shader;
+     ShaderFeatureFlags shaderFeatures = 0;
+@@ -1516,7 +1518,7 @@ WP<CShader> CHyprOpenGLImpl::renderToFBInternal(CRenderContext& ctx, SP<ITexture
+         (ctx.m_data.currentWindow->presentation().notRespondingTint() > 0 || ctx.m_data.currentWindow->presentation().dimPercent() > 0))
+         shaderFeatures |= SH_FEAT_TINT;
+ 
+-    if (data.round > 0)
++    if (ROUNDING.isRounded())
+         shaderFeatures |= SH_FEAT_ROUNDING;
+ 
+     if (!skipCM) {
+@@ -1584,7 +1586,7 @@ WP<CShader> CHyprOpenGLImpl::renderToFBInternal(CRenderContext& ctx, SP<ITexture
+     // Rounded corners
+     shader->setUniformFloat2(SHADER_TOP_LEFT, TOPLEFT.x, TOPLEFT.y);
+     shader->setUniformFloat2(SHADER_FULL_SIZE, FULLSIZE.x, FULLSIZE.y);
+-    shader->setUniformFloat(SHADER_RADIUS, data.round);
++    shader->setUniformFloat4(SHADER_RADIUS, ROUNDING.topLeft, ROUNDING.topRight, ROUNDING.bottomRight, ROUNDING.bottomLeft);
+     shader->setUniformFloat(SHADER_ROUNDING_POWER, data.roundingPower);
+ 
+     if (data.motionBlur.enabled) {
+@@ -2053,7 +2055,8 @@ void CHyprOpenGLImpl::renderBorder(CRenderContext& ctx, const CBox& box, const C
+     newBox.width += 2 * scaledBorderSize;
+     newBox.height += 2 * scaledBorderSize;
+ 
+-    float       round = data.round + (data.round == 0 ? 0 : scaledBorderSize);
++    const auto  round      = data.round.expanded(scaledBorderSize).clamped(newBox.size());
++    const auto  outerRound = data.outerRound == Math::SCornerRadii{-1.F} ? round : data.outerRound.clamped(newBox.size());
+ 
+     const auto& glMatrix = g_pHyprRenderer->projectBoxToTarget(ctx, newBox);
+ 
+@@ -2082,8 +2085,8 @@ void CHyprOpenGLImpl::renderBorder(CRenderContext& ctx, const CBox& box, const C
+     shader->setUniformFloat2(SHADER_TOP_LEFT, sc<float>(TOPLEFT.x), sc<float>(TOPLEFT.y));
+     shader->setUniformFloat2(SHADER_FULL_SIZE, sc<float>(FULLSIZE.x), sc<float>(FULLSIZE.y));
+     shader->setUniformFloat2(SHADER_FULL_SIZE_UNTRANSFORMED, sc<float>(newBox.width), sc<float>(newBox.height));
+-    shader->setUniformFloat(SHADER_RADIUS, round);
+-    shader->setUniformFloat(SHADER_RADIUS_OUTER, data.outerRound == -1 ? round : data.outerRound);
++    shader->setUniformFloat4(SHADER_RADIUS, round.topLeft, round.topRight, round.bottomRight, round.bottomLeft);
++    shader->setUniformFloat4(SHADER_RADIUS_OUTER, outerRound.topLeft, outerRound.topRight, outerRound.bottomRight, outerRound.bottomLeft);
+     shader->setUniformFloat(SHADER_ROUNDING_POWER, data.roundingPower);
+     shader->setUniformFloat(SHADER_THICK, scaledBorderSize);
+ 
+@@ -2092,7 +2095,7 @@ void CHyprOpenGLImpl::renderBorder(CRenderContext& ctx, const CBox& box, const C
+     // calculate the border's region, which we need to render over. No need to run the shader on
+     // things outside there
+     CRegion borderRegion = ctx.m_data.damage.copy().intersect(newBox);
+-    borderRegion.subtract(innerBox.copy().expand(-scaledBorderSize - round));
++    borderRegion.subtract(innerBox.copy().expand(-scaledBorderSize - std::max(round.max(), outerRound.max())));
+ 
+     if (ctx.m_data.clipBox.width != 0 && ctx.m_data.clipBox.height != 0)
+         borderRegion.intersect(ctx.m_data.clipBox);
+@@ -2136,7 +2139,8 @@ void CHyprOpenGLImpl::renderBorder(CRenderContext& ctx, const CBox& box, const C
+     newBox.width += 2 * scaledBorderSize;
+     newBox.height += 2 * scaledBorderSize;
+ 
+-    float       round = data.round + (data.round == 0 ? 0 : scaledBorderSize);
++    const auto  round      = data.round.expanded(scaledBorderSize).clamped(newBox.size());
++    const auto  outerRound = data.outerRound == Math::SCornerRadii{-1.F} ? round : data.outerRound.clamped(newBox.size());
+ 
+     const auto& glMatrix = g_pHyprRenderer->projectBoxToTarget(ctx, newBox);
+ 
+@@ -2168,8 +2172,8 @@ void CHyprOpenGLImpl::renderBorder(CRenderContext& ctx, const CBox& box, const C
+     shader->setUniformFloat2(SHADER_TOP_LEFT, sc<float>(TOPLEFT.x), sc<float>(TOPLEFT.y));
+     shader->setUniformFloat2(SHADER_FULL_SIZE, sc<float>(FULLSIZE.x), sc<float>(FULLSIZE.y));
+     shader->setUniformFloat2(SHADER_FULL_SIZE_UNTRANSFORMED, sc<float>(newBox.width), sc<float>(newBox.height));
+-    shader->setUniformFloat(SHADER_RADIUS, round);
+-    shader->setUniformFloat(SHADER_RADIUS_OUTER, data.outerRound == -1 ? round : data.outerRound);
++    shader->setUniformFloat4(SHADER_RADIUS, round.topLeft, round.topRight, round.bottomRight, round.bottomLeft);
++    shader->setUniformFloat4(SHADER_RADIUS_OUTER, outerRound.topLeft, outerRound.topRight, outerRound.bottomRight, outerRound.bottomLeft);
+     shader->setUniformFloat(SHADER_ROUNDING_POWER, data.roundingPower);
+     shader->setUniformFloat(SHADER_THICK, scaledBorderSize);
+ 
+@@ -2178,7 +2182,7 @@ void CHyprOpenGLImpl::renderBorder(CRenderContext& ctx, const CBox& box, const C
+     // calculate the border's region, which we need to render over. No need to run the shader on
+     // things outside there
+     CRegion borderRegion = ctx.m_data.damage.copy().intersect(newBox);
+-    borderRegion.subtract(innerBox.copy().expand(-scaledBorderSize - round));
++    borderRegion.subtract(innerBox.copy().expand(-scaledBorderSize - std::max(round.max(), outerRound.max())));
+ 
+     if (ctx.m_data.clipBox.width != 0 && ctx.m_data.clipBox.height != 0)
+         borderRegion.intersect(ctx.m_data.clipBox);
+@@ -2194,12 +2198,12 @@ void CHyprOpenGLImpl::renderBorder(CRenderContext& ctx, const CBox& box, const C
+     blend(BLEND);
+ }
+ 
+-void CHyprOpenGLImpl::renderRoundedShadow(CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& grad, float a,
+-                                          const Render::SWindowRenderPresentation& presentation) {
++void CHyprOpenGLImpl::renderRoundedShadow(CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& grad,
++                                          float a, const Render::SWindowRenderPresentation& presentation) {
+     renderRoundedShadow(ctx, box, round, roundingPower, range, grad, Config::CGradientValueData{}, 0.f, a, presentation);
+ }
+ 
+-void CHyprOpenGLImpl::renderRoundedShadow(CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& grad1,
++void CHyprOpenGLImpl::renderRoundedShadow(CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& grad1,
+                                           const Config::CGradientValueData& grad2, float lerp, float a, const Render::SWindowRenderPresentation& presentation) {
+     auto& m_renderData = ctx.m_data;
+     RASSERT(m_renderData.pMonitor, "Tried to render shadow without begin()!");
+@@ -2245,21 +2249,22 @@ void CHyprOpenGLImpl::renderRoundedShadow(CRenderContext& ctx, const CBox& box,
+     shader->setUniformFloat(SHADER_ALPHA, a);
+     shader->setUniformFloat(SHADER_GRADIENT_LERP, lerp);
+ 
+-    const auto TOPLEFT     = Vector2D(range + round, range + round);
+-    const auto BOTTOMRIGHT = Vector2D(newBox.width - (range + round), newBox.height - (range + round));
++    const auto TOPLEFT     = Vector2D(range, range);
++    const auto BOTTOMRIGHT = Vector2D(newBox.width - range, newBox.height - range);
+     const auto FULLSIZE    = Vector2D(newBox.width, newBox.height);
++    round                  = round.clamped(BOTTOMRIGHT - TOPLEFT);
+ 
+     // Rounded corners
+     shader->setUniformFloat2(SHADER_TOP_LEFT, sc<float>(TOPLEFT.x), sc<float>(TOPLEFT.y));
+     shader->setUniformFloat2(SHADER_BOTTOM_RIGHT, sc<float>(BOTTOMRIGHT.x), sc<float>(BOTTOMRIGHT.y));
+     shader->setUniformFloat2(SHADER_FULL_SIZE, sc<float>(FULLSIZE.x), sc<float>(FULLSIZE.y));
+-    shader->setUniformFloat(SHADER_RADIUS, round);
++    shader->setUniformFloat4(SHADER_RADIUS, round.topLeft, round.topRight, round.bottomRight, round.bottomLeft);
+     shader->setUniformFloat(SHADER_ROUNDING_POWER, roundingPower);
+     shader->setUniformFloat(SHADER_RANGE, range);
+     shader->setUniformFloat(SHADER_SHADOW_POWER, SHADOWPOWER);
+     shader->setUniformFloat2(SHADER_WINDOW_TOP_LEFT, -1.F, -1.F);
+     shader->setUniformFloat2(SHADER_WINDOW_BOTTOM_RIGHT, -1.F, -1.F);
+-    shader->setUniformFloat(SHADER_THICK, 0.F);
++    shader->setUniformFloat4(SHADER_THICK, 0.F, 0.F, 0.F, 0.F);
+ 
+     glBindVertexArray(shader->getUniformLocation(SHADER_SHADER_VAO));
+ 
+@@ -2285,14 +2290,16 @@ void CHyprOpenGLImpl::renderRoundedShadow(CRenderContext& ctx, const CBox& box,
+                 const auto cutoutTopLeft     = scaledWindowBox.pos() - newBox.pos();
+                 const auto cutoutBottomRight = cutoutTopLeft + scaledWindowBox.size();
+ 
+-                float      cutoutRadius = std::max(0.F, sc<float>(PWINDOW->presentation().rounding() * m_renderData.pMonitor->m_scale));
+-                cutoutRadius            = std::round(cutoutRadius * m_renderData.renderModif.combinedScale());
++                auto       cutoutRadius = Math::SCornerRadii{PWINDOW->presentation().rounding()} * m_renderData.pMonitor->m_scale * m_renderData.renderModif.combinedScale();
++                cutoutRadius            = Math::SCornerRadii{std::round(cutoutRadius.topLeft), std::round(cutoutRadius.topRight), std::round(cutoutRadius.bottomRight),
++                                                             std::round(cutoutRadius.bottomLeft)}
++                                              .clamped(scaledWindowBox.size());
+ 
+                 shader->setUniformFloat2(SHADER_WINDOW_TOP_LEFT, sc<float>(cutoutTopLeft.x), sc<float>(cutoutTopLeft.y));
+                 shader->setUniformFloat2(SHADER_WINDOW_BOTTOM_RIGHT, sc<float>(cutoutBottomRight.x), sc<float>(cutoutBottomRight.y));
+-                shader->setUniformFloat(SHADER_THICK, cutoutRadius);
++                shader->setUniformFloat4(SHADER_THICK, cutoutRadius.topLeft, cutoutRadius.topRight, cutoutRadius.bottomRight, cutoutRadius.bottomLeft);
+ 
+-                drawRegion.subtract(scaledWindowBox.copy().expand(-sc<int>(std::round(cutoutRadius))));
++                drawRegion.subtract(scaledWindowBox.copy().expand(-std::ceil(cutoutRadius.max())));
+             }
+         }
+     }
+@@ -2306,11 +2313,11 @@ void CHyprOpenGLImpl::renderRoundedShadow(CRenderContext& ctx, const CBox& box,
+     glBindVertexArray(0);
+ }
+ 
+-void CHyprOpenGLImpl::renderInnerGlow(CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& grad, int glowPower,
+-                                      float a) {
++void CHyprOpenGLImpl::renderInnerGlow(CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& grad,
++                                      int glowPower, float a) {
+     renderInnerGlow(ctx, box, round, roundingPower, range, grad, Config::CGradientValueData{}, 0.f, glowPower, a);
+ }
+-void CHyprOpenGLImpl::renderInnerGlow(CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& grad1,
++void CHyprOpenGLImpl::renderInnerGlow(CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& grad1,
+                                       const Config::CGradientValueData& grad2, float lerp, int glowPower, float a) {
+     auto& m_renderData = ctx.m_data;
+     RASSERT(m_renderData.pMonitor, "Tried to render inner glow without begin()!");
+@@ -2354,14 +2361,15 @@ void CHyprOpenGLImpl::renderInnerGlow(CRenderContext& ctx, const CBox& box, int
+     shader->setUniformFloat(SHADER_ALPHA, a);
+     shader->setUniformFloat(SHADER_GRADIENT_LERP, lerp);
+ 
+-    const auto TOPLEFT     = Vector2D(round, round);
+-    const auto BOTTOMRIGHT = Vector2D(newBox.width - round, newBox.height - round);
++    const auto TOPLEFT     = Vector2D(0, 0);
++    const auto BOTTOMRIGHT = Vector2D(newBox.width, newBox.height);
+     const auto FULLSIZE    = Vector2D(newBox.width, newBox.height);
++    round                  = round.clamped(FULLSIZE);
+ 
+     shader->setUniformFloat2(SHADER_TOP_LEFT, sc<float>(TOPLEFT.x), sc<float>(TOPLEFT.y));
+     shader->setUniformFloat2(SHADER_BOTTOM_RIGHT, sc<float>(BOTTOMRIGHT.x), sc<float>(BOTTOMRIGHT.y));
+     shader->setUniformFloat2(SHADER_FULL_SIZE, sc<float>(FULLSIZE.x), sc<float>(FULLSIZE.y));
+-    shader->setUniformFloat(SHADER_RADIUS, round);
++    shader->setUniformFloat4(SHADER_RADIUS, round.topLeft, round.topRight, round.bottomRight, round.bottomLeft);
+     shader->setUniformFloat(SHADER_ROUNDING_POWER, roundingPower);
+     shader->setUniformFloat(SHADER_RANGE, range);
+     shader->setUniformFloat(SHADER_SHADOW_POWER, GLOWPOWER);
+diff --git a/src/render/OpenGL.hpp b/src/render/OpenGL.hpp
+index ffaa353..1f51608 100644
+--- a/src/render/OpenGL.hpp
++++ b/src/render/OpenGL.hpp
+@@ -5,6 +5,7 @@
+ #include "../helpers/Color.hpp"
+ #include "../helpers/time/Timer.hpp"
+ #include "../helpers/math/Math.hpp"
++#include "../helpers/math/CornerRadii.hpp"
+ #include "../helpers/Format.hpp"
+ #include "../helpers/DeformableMesh.hpp"
+ #include "../helpers/sync/SyncTimeline.hpp"
+@@ -135,8 +136,8 @@ namespace Render::GL {
+         ~CHyprOpenGLImpl();
+ 
+         struct SRectRenderData {
+-            const CRegion*                    damage        = nullptr;
+-            int                               round         = 0;
++            const CRegion*                    damage = nullptr;
++            Math::SCornerRadii                round;
+             float                             roundingPower = 2.F;
+             bool                              blur          = false;
+             float                             blurA         = 1.F;
+@@ -153,10 +154,10 @@ namespace Render::GL {
+             bool                   blockBlurOptimization = false;
+             SP<ITexture>           blurredBG;
+             SP<ITexture>           blurAlphaMatte;
+-            const CRegion*         damage           = nullptr;
+-            SP<CWLSurfaceResource> surface          = nullptr;
+-            float                  a                = 1.F;
+-            int                    round            = 0;
++            const CRegion*         damage  = nullptr;
++            SP<CWLSurfaceResource> surface = nullptr;
++            float                  a       = 1.F;
++            Math::SCornerRadii     round;
+             float                  roundingPower    = 2.F;
+             bool                   blurProportional = false;
+             bool                   discardActive    = false;
+@@ -180,11 +181,11 @@ namespace Render::GL {
+         };
+ 
+         struct SBorderRenderData {
+-            int   round         = 0;
+-            float roundingPower = 2.F;
+-            int   borderSize    = 1;
+-            float a             = 1.0;
+-            int   outerRound    = -1; /* use round */
++            Math::SCornerRadii round         = 0;
++            float              roundingPower = 2.F;
++            int                borderSize    = 1;
++            float              a             = 1.0;
++            Math::SCornerRadii outerRound    = -1; /* use round */
+         };
+ 
+         void makeEGLCurrent();
+@@ -195,12 +196,13 @@ namespace Render::GL {
+         void renderRect(CRenderContext& ctx, const CBox&, const CHyprColor&, SRectRenderData data);
+         void renderTexture(CRenderContext& ctx, SP<ITexture>, const CBox&, STextureRenderData data);
+         void renderTextureMesh(CRenderContext& ctx, SP<ITexture>, const CBox&, const std::vector<SMeshRenderVertex>& vertices, STextureRenderData data);
+-        void renderRoundedShadow(CRenderContext& ctx, const CBox&, int round, float roundingPower, int range, const Config::CGradientValueData& color, float a,
++        void renderRoundedShadow(CRenderContext& ctx, const CBox&, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& color, float a,
+                                  const Render::SWindowRenderPresentation& presentation);
+-        void renderRoundedShadow(CRenderContext& ctx, const CBox&, int round, float roundingPower, int range, const Config::CGradientValueData& grad1,
++        void renderRoundedShadow(CRenderContext& ctx, const CBox&, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& grad1,
+                                  const Config::CGradientValueData& grad2, float lerp, float a, const Render::SWindowRenderPresentation& presentation);
+-        void renderInnerGlow(CRenderContext& ctx, const CBox&, int round, float roundingPower, int range, const Config::CGradientValueData& color, int glowPower, float a = 1.0);
+-        void renderInnerGlow(CRenderContext& ctx, const CBox&, int round, float roundingPower, int range, const Config::CGradientValueData& grad1,
++        void renderInnerGlow(CRenderContext& ctx, const CBox&, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& color, int glowPower,
++                             float a = 1.0);
++        void renderInnerGlow(CRenderContext& ctx, const CBox&, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& grad1,
+                              const Config::CGradientValueData& grad2, float lerp, int glowPower, float a = 1.0);
+         void renderBorder(CRenderContext& ctx, const CBox&, const Config::CGradientValueData&, SBorderRenderData data);
+         void renderBorder(CRenderContext& ctx, const CBox&, const Config::CGradientValueData&, const Config::CGradientValueData&, float lerp, SBorderRenderData data);
+diff --git a/src/render/Renderer.cpp b/src/render/Renderer.cpp
+index a748a54..d27b866 100644
+--- a/src/render/Renderer.cpp
++++ b/src/render/Renderer.cpp
+@@ -658,7 +658,7 @@ void IHyprRenderer::renderWindow(CRenderContext& ctx, PHLWINDOW pWindow, PHLMONI
+     renderdata.alpha     = presentation.alpha;
+     renderdata.decorate =
+         decorate && !pWindow->backend().traits().suggestsNoBorder && Fullscreen::controller()->getFullscreenModes(pWindow).internal != Fullscreen::FSMODE_FULLSCREEN;
+-    renderdata.rounding      = standalone || renderdata.dontRound ? 0 : pWindow->presentation().rounding() * pMonitor->m_scale;
++    renderdata.rounding      = standalone || renderdata.dontRound ? Math::SCornerRadii{} : pWindow->presentation().rounding() * pMonitor->m_scale;
+     renderdata.roundingPower = standalone || renderdata.dontRound ? 2.0f : pWindow->presentation().roundingPower();
+     renderdata.blur          = !standalone && !ctx.m_renderingSnapshot && pWindow->shouldBlur(presentation);
+     renderdata.pWindow       = pWindow;
+@@ -744,7 +744,7 @@ void IHyprRenderer::renderWindow(CRenderContext& ctx, PHLWINDOW pWindow, PHLMONI
+             CRectPassElement::SRectData data;
+             data.color                 = CHyprColor(0, 0, 0, 0);
+             data.box                   = wb;
+-            data.round                 = renderdata.dontRound ? 0 : renderdata.rounding - 1;
++            data.round                 = renderdata.dontRound ? Math::SCornerRadii{} : renderdata.rounding.inset(1.F);
+             data.blur                  = true;
+             data.blurA                 = renderdata.fadeAlpha;
+             data.xray                  = shouldUseNewBlurOptimizations(ctx, nullptr, pWindow);
+@@ -808,7 +808,7 @@ void IHyprRenderer::renderWindow(CRenderContext& ctx, PHLWINDOW pWindow, PHLMONI
+                                .blur                  = windowBlur,
+                                .blurUsesLive          = windowBlurUsesLive,
+                                .blurA                 = renderdata.fadeAlpha,
+-                               .blurRound             = renderdata.dontRound ? 0 : std::max(renderdata.rounding - 1, 0),
++                               .blurRound             = renderdata.dontRound ? Math::SCornerRadii{} : renderdata.rounding.inset(1.F),
+                                .blurRoundingPower     = renderdata.roundingPower,
+                                .transformedBox        = transformedBox,
+                                .motionBlur            = windowMotionBlur,
+diff --git a/src/render/Renderer.hpp b/src/render/Renderer.hpp
+index a5307fa..19f92d2 100644
+--- a/src/render/Renderer.hpp
++++ b/src/render/Renderer.hpp
+@@ -200,25 +200,25 @@ namespace Render {
+         virtual SP<ITexture> renderText(Hyprgraphics::CTextResource::STextResourceData&& data);
+         SP<ITexture>         loadAsset(const std::string& filename);
+         virtual bool         shouldUseNewBlurOptimizations(CRenderContext& ctx, PHLLS pLayer, PHLWINDOW pWindow);
+-        virtual bool         explicitSyncSupported()                                                                                                                         = 0;
+-        virtual bool         fp16Supported()                                                                                                                                 = 0;
+-        virtual std::vector<SDRMFormat> getDRMFormats()                                                                                                                      = 0;
+-        virtual std::vector<uint64_t>   getDRMFormatModifiers(DRMFormat format)                                                                                              = 0;
+-        virtual SP<IFramebuffer>        createFB(const std::string& name = "")                                                                                               = 0;
+-        virtual void                    disableScissor()                                                                                                                     = 0;
+-        virtual void                    blend(bool enabled)                                                                                                                  = 0;
+-        virtual void             drawShadow(CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& color, float a,
+-                                            const SWindowRenderPresentation& presentation)                                                                                   = 0;
+-        virtual void             drawShadow(CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& grad1,
+-                                            const Config::CGradientValueData& grad2, float lerp, float a, const SWindowRenderPresentation& presentation)                     = 0;
+-        virtual void             drawGlow(CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& color, float a) = 0;
+-        virtual void             drawGlow(CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& grad1,
+-                                          const Config::CGradientValueData& grad2, float lerp, float a)                                                                      = 0;
+-        virtual void             setViewport(int x, int y, int width, int height)                                                                                            = 0;
+-
+-        bool                     preBlurQueued(PHLMONITORREF pMonitor);
+-        bool                     preBlurQueued(CRenderContext& ctx);
+-        SP<ITexture>             getBlurTexture(CRenderContext& ctx);
++        virtual bool         explicitSyncSupported()                                                                                                                            = 0;
++        virtual bool         fp16Supported()                                                                                                                                    = 0;
++        virtual std::vector<SDRMFormat> getDRMFormats()                                                                                                                         = 0;
++        virtual std::vector<uint64_t>   getDRMFormatModifiers(DRMFormat format)                                                                                                 = 0;
++        virtual SP<IFramebuffer>        createFB(const std::string& name = "")                                                                                                  = 0;
++        virtual void                    disableScissor()                                                                                                                        = 0;
++        virtual void                    blend(bool enabled)                                                                                                                     = 0;
++        virtual void drawShadow(CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& color, float a,
++                                const SWindowRenderPresentation& presentation)                                                                                                  = 0;
++        virtual void drawShadow(CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& grad1,
++                                const Config::CGradientValueData& grad2, float lerp, float a, const SWindowRenderPresentation& presentation)                                    = 0;
++        virtual void drawGlow(CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& color, float a) = 0;
++        virtual void drawGlow(CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& grad1,
++                              const Config::CGradientValueData& grad2, float lerp, float a)                                                                                     = 0;
++        virtual void setViewport(int x, int y, int width, int height)                                                                                                           = 0;
++
++        bool         preBlurQueued(PHLMONITORREF pMonitor);
++        bool         preBlurQueued(CRenderContext& ctx);
++        SP<ITexture> getBlurTexture(CRenderContext& ctx);
+         SP<IFramebuffer>         getWorkBuffer(CRenderContext& ctx, std::optional<Vector2D> size = std::nullopt);
+         void                     sendFrameEventsToWorkspace(PHLMONITOR pMonitor, PHLWORKSPACE pWorkspace, const Time::steady_tp& now);
+ 
+diff --git a/src/render/ShaderLoader.hpp b/src/render/ShaderLoader.hpp
+index 744e576..7ceb9de 100644
+--- a/src/render/ShaderLoader.hpp
++++ b/src/render/ShaderLoader.hpp
+@@ -16,7 +16,7 @@ namespace Render {
+         SH_FEAT_RGBA              = (1 << 0),  // RGBA/RGBX texture sampling
+         SH_FEAT_DISCARD           = (1 << 1),  // RGBA/RGBX texture sampling
+         SH_FEAT_TINT              = (1 << 2),  // uniforms: tint; condition: applyTint
+-        SH_FEAT_ROUNDING          = (1 << 3),  // uniforms: radius, roundingPower, topLeft, fullSize; condition: radius > 0
++        SH_FEAT_ROUNDING          = (1 << 3),  // uniforms: radius, roundingPower, topLeft, fullSize; condition: any radius > 0
+         SH_FEAT_CM                = (1 << 4),  // uniforms: srcTFRange, dstTFRange, srcRefLuminance, convertMatrix; condition: !skipCM
+         SH_FEAT_TONEMAP           = (1 << 5),  // uniforms: maxLuminance, dstMaxLuminance, dstRefLuminance; condition: maxLuminance < dstMaxLuminance * 1.01
+         SH_FEAT_SDR_MOD           = (1 << 6),  // uniforms: sdrSaturation, sdrBrightnessMultiplier; condition: SDR <-> HDR && (sdrSaturation != 1 || sdrBrightnessMultiplier != 1)
+diff --git a/src/render/blur/Provider.hpp b/src/render/blur/Provider.hpp
+index c65aec1..5e94c48 100644
+--- a/src/render/blur/Provider.hpp
++++ b/src/render/blur/Provider.hpp
+@@ -2,6 +2,7 @@
+ 
+ #include "../../desktop/DesktopTypes.hpp"
+ #include "../../helpers/math/Math.hpp"
++#include "../../helpers/math/CornerRadii.hpp"
+ #include "../Framebuffer.hpp"
+ #include "../WindowRenderPresentation.hpp"
+ 
+@@ -10,9 +11,9 @@
+ namespace Render {
+     class CRenderContext;
+     struct SBlurShape {
+-        CBox  box;
+-        float radius        = 0.F;
+-        float roundingPower = 2.F;
++        CBox               box;
++        Math::SCornerRadii radius;
++        float              roundingPower = 2.F;
+     };
+ 
+     struct SBlurContext {
+diff --git a/src/render/decorations/CHyprBorderDecoration.cpp b/src/render/decorations/CHyprBorderDecoration.cpp
+index 79b60d1..5d2f780 100644
+--- a/src/render/decorations/CHyprBorderDecoration.cpp
++++ b/src/render/decorations/CHyprBorderDecoration.cpp
+@@ -65,11 +65,11 @@ void CHyprBorderDecoration::draw(Render::CRenderContext& ctx, PHLMONITOR pMonito
+ 
+     const auto                      GRADIENT         = m_gradient.renderState();
+     int                             borderSize       = this->borderSize();
+-    const auto                      ROUNDINGBASE     = m_window->presentation().rounding();
++    const auto                      ROUNDINGBASE     = Math::SCornerRadii{m_window->presentation().rounding()};
+     const auto                      ROUNDING         = ROUNDINGBASE * pMonitor->m_scale;
+     const auto                      ROUNDINGPOWER    = m_window->presentation().roundingPower();
+     const auto                      CORRECTIONOFFSET = (borderSize * (M_SQRT2 - 1) * std::max(2.0 - ROUNDINGPOWER, 0.0));
+-    const auto                      OUTERROUND       = ((ROUNDINGBASE + borderSize) - CORRECTIONOFFSET) * pMonitor->m_scale;
++    const auto                      OUTERROUND       = ROUNDINGBASE.expanded(borderSize - CORRECTIONOFFSET) * pMonitor->m_scale;
+ 
+     CBorderPassElement::SBorderData data;
+     data.box           = windowBox;
+@@ -117,7 +117,7 @@ void CHyprBorderDecoration::damageEntire() {
+     if (GLOBAL_BOX.w <= 0 || GLOBAL_BOX.h <= 0)
+         return;
+ 
+-    const auto ROUNDING   = m_window->presentation().rounding();
++    const auto ROUNDING   = Math::SCornerRadii{m_window->presentation().rounding()}.max();
+     const auto BORDERSIZE = borderSize() + 1;
+ 
+     CRegion    borderRegion(GLOBAL_BOX);
+diff --git a/src/render/decorations/CHyprDropShadowDecoration.cpp b/src/render/decorations/CHyprDropShadowDecoration.cpp
+index 1d936c0..5f26084 100644
+--- a/src/render/decorations/CHyprDropShadowDecoration.cpp
++++ b/src/render/decorations/CHyprDropShadowDecoration.cpp
+@@ -175,10 +175,10 @@ SShadowRenderData CHyprDropShadowDecoration::getRenderData(Render::CRenderContex
+     static auto PSHADOWOFFSET = CConfigValue<Config::VEC2>("decoration:shadow:offset");
+ 
+     const auto  BORDERSIZE       = PWINDOW->presentation().borderSize();
+-    const auto  ROUNDINGBASE     = PWINDOW->presentation().rounding();
++    const auto  ROUNDINGBASE     = Math::SCornerRadii{PWINDOW->presentation().rounding()};
+     const auto  ROUNDINGPOWER    = PWINDOW->presentation().roundingPower();
+     const auto  CORRECTIONOFFSET = (BORDERSIZE * (M_SQRT2 - 1) * std::max(2.0 - ROUNDINGPOWER, 0.0));
+-    const auto  ROUNDING         = ROUNDINGBASE > 0 ? (ROUNDINGBASE + BORDERSIZE) - CORRECTIONOFFSET : 0;
++    const auto  ROUNDING         = ROUNDINGBASE.expanded(BORDERSIZE - CORRECTIONOFFSET);
+     const auto  WORKSPACEOFFSET  = presentation.workspaceOffset;
+ 
+     // draw the shadow
+@@ -259,8 +259,8 @@ eDecorationLayer CHyprDropShadowDecoration::getDecorationLayer() {
+     return DECORATION_LAYER_BOTTOM;
+ }
+ 
+-void CHyprDropShadowDecoration::drawShadowInternal(Render::CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& grad,
+-                                                   float a, const Render::SWindowRenderPresentation& presentation) {
++void CHyprDropShadowDecoration::drawShadowInternal(Render::CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range,
++                                                   const Config::CGradientValueData& grad, float a, const Render::SWindowRenderPresentation& presentation) {
+     static auto PSHADOWSHARP = CConfigValue<Config::INTEGER>("decoration:shadow:sharp");
+ 
+     if (box.w < 1 || box.h < 1)
+@@ -283,8 +283,9 @@ void CHyprDropShadowDecoration::drawShadowInternal(Render::CRenderContext& ctx,
+         g_pHyprRenderer->drawShadow(ctx, box, round, roundingPower, range, grad, a, presentation);
+ }
+ 
+-void CHyprDropShadowDecoration::drawShadowInternal(Render::CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& grad1,
+-                                                   const Config::CGradientValueData& grad2, float lerp, float a, const Render::SWindowRenderPresentation& presentation) {
++void CHyprDropShadowDecoration::drawShadowInternal(Render::CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range,
++                                                   const Config::CGradientValueData& grad1, const Config::CGradientValueData& grad2, float lerp, float a,
++                                                   const Render::SWindowRenderPresentation& presentation) {
+     static auto PSHADOWSHARP = CConfigValue<Config::INTEGER>("decoration:shadow:sharp");
+ 
+     if (box.w < 1 || box.h < 1)
+diff --git a/src/render/decorations/CHyprDropShadowDecoration.hpp b/src/render/decorations/CHyprDropShadowDecoration.hpp
+index 8fe7607..711b318 100644
+--- a/src/render/decorations/CHyprDropShadowDecoration.hpp
++++ b/src/render/decorations/CHyprDropShadowDecoration.hpp
+@@ -2,13 +2,14 @@
+ 
+ #include "AnimatedDecorationGradient.hpp"
+ #include "IHyprWindowDecoration.hpp"
++#include "../../helpers/math/CornerRadii.hpp"
+ 
+ struct SShadowRenderData {
+-    bool  valid = false;
+-    CBox  fullBox;
+-    float rounding      = 0;
+-    float roundingPower = 0;
+-    int   size          = 0;
++    bool               valid = false;
++    CBox               fullBox;
++    Math::SCornerRadii rounding      = 0;
++    float              roundingPower = 0;
++    int                size          = 0;
+ };
+ 
+ class CHyprDropShadowDecoration : public IHyprWindowDecoration {
+@@ -57,9 +58,9 @@ class CHyprDropShadowDecoration : public IHyprWindowDecoration {
+     Vector2D                    m_lastWindowPos;
+     Vector2D                    m_lastWindowSize;
+ 
+-    void drawShadowInternal(Render::CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& grad, float a,
++    void drawShadowInternal(Render::CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& grad, float a,
+                             const Render::SWindowRenderPresentation& presentation);
+-    void drawShadowInternal(Render::CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& grad1,
++    void drawShadowInternal(Render::CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& grad1,
+                             const Config::CGradientValueData& grad2, float lerp, float a, const Render::SWindowRenderPresentation& presentation);
+ 
+     CBox m_lastWindowBox          = {0};
+diff --git a/src/render/decorations/CHyprInnerGlowDecoration.cpp b/src/render/decorations/CHyprInnerGlowDecoration.cpp
+index 2940e90..7cfff47 100644
+--- a/src/render/decorations/CHyprInnerGlowDecoration.cpp
++++ b/src/render/decorations/CHyprInnerGlowDecoration.cpp
+@@ -117,7 +117,7 @@ void CHyprInnerGlowDecoration::render(Render::CRenderContext& ctx, PHLMONITOR pM
+     if (!validMapped(PWINDOW))
+         return;
+ 
+-    const auto ROUNDING      = PWINDOW->presentation().rounding() > 0 ? PWINDOW->presentation().rounding() - 1 : PWINDOW->presentation().rounding();
++    const auto ROUNDING      = Math::SCornerRadii{PWINDOW->presentation().rounding()};
+     const auto ROUNDINGPOWER = PWINDOW->presentation().roundingPower();
+ 
+     CBox       windowBox = {m_lastWindowPos.x, m_lastWindowPos.y, m_lastWindowSize.x, m_lastWindowSize.y};
+@@ -144,8 +144,8 @@ void CHyprInnerGlowDecoration::render(Render::CRenderContext& ctx, PHLMONITOR pM
+     ctx.m_data.currentWindow.reset();
+ }
+ 
+-void CHyprInnerGlowDecoration::drawGlowInternal(Render::CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& grad,
+-                                                float a) {
++void CHyprInnerGlowDecoration::drawGlowInternal(Render::CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range,
++                                                const Config::CGradientValueData& grad, float a) {
+     if (box.w < 1 || box.h < 1)
+         return;
+     g_pHyprRenderer->blend(true);
+@@ -154,8 +154,8 @@ void CHyprInnerGlowDecoration::drawGlowInternal(Render::CRenderContext& ctx, con
+     ctx.m_data.currentWindow.reset();
+ }
+ 
+-void CHyprInnerGlowDecoration::drawGlowInternal(Render::CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& grad1,
+-                                                const Config::CGradientValueData& grad2, float lerp, float a) {
++void CHyprInnerGlowDecoration::drawGlowInternal(Render::CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range,
++                                                const Config::CGradientValueData& grad1, const Config::CGradientValueData& grad2, float lerp, float a) {
+     if (box.w < 1 || box.h < 1)
+         return;
+     g_pHyprRenderer->blend(true);
+diff --git a/src/render/decorations/CHyprInnerGlowDecoration.hpp b/src/render/decorations/CHyprInnerGlowDecoration.hpp
+index cf9b3df..da3d1f9 100644
+--- a/src/render/decorations/CHyprInnerGlowDecoration.hpp
++++ b/src/render/decorations/CHyprInnerGlowDecoration.hpp
+@@ -3,6 +3,10 @@
+ #include "AnimatedDecorationGradient.hpp"
+ #include "IHyprWindowDecoration.hpp"
+ 
++namespace Math {
++    struct SCornerRadii;
++}
++
+ class CHyprInnerGlowDecoration : public IHyprWindowDecoration {
+   public:
+     CHyprInnerGlowDecoration(PHLWINDOW);
+@@ -34,12 +38,12 @@ class CHyprInnerGlowDecoration : public IHyprWindowDecoration {
+     void                               render(Render::CRenderContext& ctx, PHLMONITOR, float const& a, const Render::SWindowRenderPresentation& presentation);
+ 
+   private:
+-    bool         visible();
+-    void         drawGlowInternal(Render::CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& grad, float a);
+-    void         drawGlowInternal(Render::CRenderContext& ctx, const CBox& box, int round, float roundingPower, int range, const Config::CGradientValueData& grad1,
+-                                  const Config::CGradientValueData& grad2, float lerp, float a);
++    bool visible();
++    void drawGlowInternal(Render::CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& grad, float a);
++    void drawGlowInternal(Render::CRenderContext& ctx, const CBox& box, Math::SCornerRadii round, float roundingPower, int range, const Config::CGradientValueData& grad1,
++                          const Config::CGradientValueData& grad2, float lerp, float a);
+ 
+-    PHLWINDOWREF m_window;
++    PHLWINDOWREF                m_window;
+ 
+     CAnimatedDecorationGradient m_gradient;
+ 
+diff --git a/src/render/gl/blur/Acrylic.cpp b/src/render/gl/blur/Acrylic.cpp
+index a9d68aa..b0427b0 100644
+--- a/src/render/gl/blur/Acrylic.cpp
++++ b/src/render/gl/blur/Acrylic.cpp
+@@ -83,7 +83,8 @@ void CAcrylicBlurMaterial::bindFinish(CRenderContext& ctx, WP<CShader> shader, c
+ 
+     shader->setUniformInt(SHADER_ACRYLIC_ENABLED, 1);
+     shader->setUniformFloat4(SHADER_ACRYLIC_EXTENT, sc<float>(extent.x), sc<float>(extent.y), sc<float>(extent.width), sc<float>(extent.height));
+-    shader->setUniformFloat(SHADER_ACRYLIC_RADIUS, std::max(context.blurContext.shape->radius, 0.F));
++    const auto RADII = context.blurContext.shape->radius.clamped(extent.size());
++    shader->setUniformFloat4(SHADER_ACRYLIC_RADIUS, RADII.topLeft, RADII.topRight, RADII.bottomRight, RADII.bottomLeft);
+     shader->setUniformFloat(SHADER_ACRYLIC_ROUNDING_POWER, std::max(context.blurContext.shape->roundingPower, 1.F));
+     shader->setUniformFloat(SHADER_ACRYLIC_REFRACTION, std::clamp(*PACRYLICREFRACTION, 0.F, MAX_ACRYLIC_REFRACTION));
+     shader->setUniformFloat(SHADER_ACRYLIC_BULB, std::clamp(*PACRYLICBULB, MIN_ACRYLIC_BULB, MAX_ACRYLIC_BULB));
+diff --git a/src/render/pass/BorderPassElement.hpp b/src/render/pass/BorderPassElement.hpp
+index e677097..6a56d06 100644
+--- a/src/render/pass/BorderPassElement.hpp
++++ b/src/render/pass/BorderPassElement.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ #include "PassElement.hpp"
+ #include "../../config/shared/complex/ComplexDataTypes.hpp"
++#include "../../helpers/math/CornerRadii.hpp"
+ 
+ class CBorderPassElement : public IPassElement {
+   public:
+@@ -9,7 +10,9 @@ class CBorderPassElement : public IPassElement {
+         Config::CGradientValueData grad1, grad2;
+         bool                       hasGrad2 = false;
+         float                      lerp = 0.F, a = 1.F;
+-        int                        round = 0, borderSize = 1, outerRound = -1;
++        Math::SCornerRadii         round         = 0;
++        int                        borderSize    = 1;
++        Math::SCornerRadii         outerRound    = -1;
+         float                      roundingPower = 2.F;
+         PHLWINDOWREF               window;
+     };
+diff --git a/src/render/pass/RectPassElement.cpp b/src/render/pass/RectPassElement.cpp
+index e67f6a6..b38fefc 100644
+--- a/src/render/pass/RectPassElement.cpp
++++ b/src/render/pass/RectPassElement.cpp
+@@ -1,5 +1,6 @@
+ #include "RectPassElement.hpp"
+ #include "../Renderer.hpp"
++#include <cmath>
+ 
+ CRectPassElement::CRectPassElement(const CRectPassElement::SRectData& data_) : m_data(data_) {
+     ;
+@@ -21,7 +22,7 @@ CRegion CRectPassElement::opaqueRegion(Render::CRenderContext& ctx) {
+     if (m_data.color.a < 1.F)
+         return CRegion{};
+ 
+-    CRegion rg = boundingBox(ctx)->expand(-m_data.round);
++    CRegion rg = boundingBox(ctx)->expand(-std::ceil(std::max(0.F, m_data.round.max()) / ctx.m_data.pMonitor->m_scale));
+ 
+     if (!m_data.clipBox.empty())
+         rg.intersect(m_data.clipBox);
+diff --git a/src/render/pass/RectPassElement.hpp b/src/render/pass/RectPassElement.hpp
+index fee3f2f..d091791 100644
+--- a/src/render/pass/RectPassElement.hpp
++++ b/src/render/pass/RectPassElement.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ #include "PassElement.hpp"
+ #include "../WindowRenderPresentation.hpp"
++#include "../../helpers/math/CornerRadii.hpp"
+ #include <hyprutils/math/Region.hpp>
+ #include <optional>
+ 
+@@ -9,7 +10,7 @@ class CRectPassElement : public IPassElement {
+     struct SRectData {
+         CBox                              box;
+         CHyprColor                        color;
+-        int                               round         = 0;
++        Math::SCornerRadii                round;
+         float                             roundingPower = 2.0f;
+         bool                              blur = false, xray = false;
+         float                             blurA = 1.F;
+diff --git a/src/render/pass/SurfacePassElement.cpp b/src/render/pass/SurfacePassElement.cpp
+index a67f1e5..0be1d29 100644
+--- a/src/render/pass/SurfacePassElement.cpp
++++ b/src/render/pass/SurfacePassElement.cpp
+@@ -130,10 +130,10 @@ CRegion CSurfacePassElement::opaqueRegion(Render::CRenderContext& ctx) {
+         CRegion    opaqueSurf = m_data.surface->m_current.opaque.copy().intersect(CBox{{}, {m_data.w, m_data.h}});
+         const auto texBox     = getTexBox();
+         opaqueSurf.scale(texBox.size() / Vector2D{m_data.w, m_data.h});
+-        return opaqueSurf.translate(m_data.pos + m_data.localPos - m_data.pMonitor->m_position).expand(-m_data.rounding);
++        return opaqueSurf.translate(m_data.pos + m_data.localPos - m_data.pMonitor->m_position).expand(-std::max(0.F, m_data.rounding.max()));
+     }
+ 
+-    return m_data.texture && m_data.texture->m_opaque ? boundingBox(ctx)->expand(-m_data.rounding) : CRegion{};
++    return m_data.texture && m_data.texture->m_opaque ? boundingBox(ctx)->expand(-std::max(0.F, m_data.rounding.max())) : CRegion{};
+ }
+ 
+ CRegion CSurfacePassElement::visibleRegion(Render::CRenderContext& ctx, bool& cancel) {
+diff --git a/src/render/pass/SurfacePassElement.hpp b/src/render/pass/SurfacePassElement.hpp
+index 86f402e..4b61af7 100644
+--- a/src/render/pass/SurfacePassElement.hpp
++++ b/src/render/pass/SurfacePassElement.hpp
+@@ -23,7 +23,7 @@ class CSurfacePassElement : public IPassElement {
+         SP<Render::ITexture>   texture     = nullptr;
+         bool                   mainSurface = true;
+         double                 w = 0, h = 0;
+-        int                    rounding      = 0;
++        Math::SCornerRadii     rounding;
+         bool                   dontRound     = true;
+         float                  roundingPower = 2.0F;
+         bool                   decorate      = false;
+diff --git a/src/render/pass/TexPassElement.hpp b/src/render/pass/TexPassElement.hpp
+index 15f3946..aa6df4d 100644
+--- a/src/render/pass/TexPassElement.hpp
++++ b/src/render/pass/TexPassElement.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ #include "PassElement.hpp"
+ #include "../WindowRenderPresentation.hpp"
++#include "../../helpers/math/CornerRadii.hpp"
+ #include <optional>
+ 
+ class CWLSurfaceResource;
+@@ -41,8 +42,8 @@ class CTexPassElement : public IPassElement {
+         float                             overallA = 1.F;
+         CRegion                           damage;
+         bool                              useProvidedDamage = false;
+-        int                               round             = 0;
+-        float                             roundingPower     = 2.0f;
++        Math::SCornerRadii                round;
++        float                             roundingPower = 2.0f;
+         CBox                              clipBox;
+         bool                              blur           = false;
+         bool                              forceBlurBlend = false;
+diff --git a/src/render/pass/TransformedWindowPassElement.hpp b/src/render/pass/TransformedWindowPassElement.hpp
+index 2e4350b..59fc983 100644
+--- a/src/render/pass/TransformedWindowPassElement.hpp
++++ b/src/render/pass/TransformedWindowPassElement.hpp
+@@ -11,10 +11,10 @@ class CTransformedWindowPassElement : public IPassElement {
+         PHLWINDOWREF                      window;
+         CBox                              currentBox;
+         CBox                              blurBox;
+-        bool                              blur              = false;
+-        bool                              blurUsesLive      = false;
+-        float                             blurA             = 1.F;
+-        int                               blurRound         = 0;
++        bool                              blur         = false;
++        bool                              blurUsesLive = false;
++        float                             blurA        = 1.F;
++        Math::SCornerRadii                blurRound;
+         float                             blurRoundingPower = 2.F;
+         CBox                              transformedBox;
+         SMotionBlurData                   motionBlur;
+diff --git a/src/render/shaders/glsl/acrylicfinish.frag b/src/render/shaders/glsl/acrylicfinish.frag
+index f0f8ffc..10f0399 100644
+--- a/src/render/shaders/glsl/acrylicfinish.frag
++++ b/src/render/shaders/glsl/acrylicfinish.frag
+@@ -10,7 +10,7 @@ uniform sampler2D sharpTex;
+ 
+ uniform int acrylicEnabled;
+ uniform vec4 acrylicExtent;
+-uniform float acrylicRadius;
++uniform vec4      acrylicRadius;
+ uniform float acrylicRoundingPower;
+ uniform float acrylicRefraction;
+ uniform float acrylicBulb;
+@@ -32,6 +32,7 @@ uniform int targetTF;
+ 
+ #include "cm_helpers.glsl"
+ #include "blurFinish.glsl"
++#include "rounding.glsl"
+ 
+ layout(location = 0) out vec4 fragColor;
+ 
+@@ -125,7 +126,7 @@ vec4 applyAcrylic(vec4 blurred) {
+     vec2 position = gl_FragCoord.xy - center;
+     float power = clamp(acrylicRoundingPower, 1.0, 10.0);
+     float minimumHalfSize = min(halfSize.x, halfSize.y);
+-    float boundaryRadius = clamp(acrylicRadius, 0.0, minimumHalfSize);
++    float boundaryRadius = clamp(cornerRadius(acrylicRadius, position), 0.0, minimumHalfSize);
+     float maximumBulb = max(minimumHalfSize * 0.8, 1.0);
+     float bulbWidth = clamp(acrylicBulb, 1.0, maximumBulb);
+ 
+diff --git a/src/render/shaders/glsl/border.frag b/src/render/shaders/glsl/border.frag
+index 8b47d79..c7397dc 100644
+--- a/src/render/shaders/glsl/border.frag
++++ b/src/render/shaders/glsl/border.frag
+@@ -8,7 +8,7 @@ in vec2       v_texcoord;
+ uniform mat3  targetPrimariesXYZ;
+ 
+ uniform vec2  fullSizeUntransformed;
+-uniform float radiusOuter;
++uniform vec4  radiusOuter;
+ uniform float thick;
+ 
+ // Gradients are in OkLabA!!!! {l, a, b, alpha}
+@@ -21,7 +21,7 @@ uniform float angle2;
+ uniform float gradientLerp;
+ uniform float alpha;
+ 
+-uniform float radius;
++uniform vec4  radius;
+ uniform float roundingPower;
+ uniform vec2  topLeft;
+ uniform vec2  fullSize;
+diff --git a/src/render/shaders/glsl/border.glsl b/src/render/shaders/glsl/border.glsl
+index ed4538b..062ecd3 100644
+--- a/src/render/shaders/glsl/border.glsl
++++ b/src/render/shaders/glsl/border.glsl
+@@ -4,16 +4,14 @@
+ #endif
+ #include "cm_helpers.glsl"
+ #include "gradient.glsl"
+-#if USE_ROUNDING
+ #include "rounding.glsl"
+-#endif
+ 
+ #if USE_MIRROR
+ vec4[2]
+ #else
+ vec4
+ #endif
+-    getBorder(vec2 v_texcoord, float alpha, vec2 fullSizeUntransformed, float radiusOuter, float thick, float radius, float roundingPower, vec2 topLeft, vec2 fullSize,
++    getBorder(vec2 v_texcoord, float alpha, vec2 fullSizeUntransformed, vec4 radiiOuter, float thick, vec4 radii, float roundingPower, vec2 topLeft, vec2 fullSize,
+               int gradientLength, vec4 gradient[10], float angle, int gradient2Length, vec4 gradient2[10], float angle2, float gradientLerp
+ #if USE_CM
+               ,
+@@ -48,6 +46,8 @@ vec4
+     bool  done = false;
+ 
+     pixCoord -= topLeft + fullSize * 0.5;
++    float radius      = cornerRadius(radii, pixCoord);
++    float radiusOuter = cornerRadius(radiiOuter, pixCoord);
+     pixCoord *= vec2(lessThan(pixCoord, vec2(0.0))) * -2.0 + 1.0;
+     pixCoordOuter = pixCoord;
+     pixCoord -= fullSize * 0.5 - radius;
+diff --git a/src/render/shaders/glsl/inner_glow.frag b/src/render/shaders/glsl/inner_glow.frag
+index 6001f06..1a65a92 100644
+--- a/src/render/shaders/glsl/inner_glow.frag
++++ b/src/render/shaders/glsl/inner_glow.frag
+@@ -12,7 +12,7 @@ uniform vec4  colorSRGB;
+ uniform vec2  topLeft;
+ uniform vec2  bottomRight;
+ uniform vec2  fullSize;
+-uniform float radius;
++uniform vec4  radius;
+ uniform float roundingPower;
+ uniform float range;
+ uniform float shadowPower;
+diff --git a/src/render/shaders/glsl/inner_glow.glsl b/src/render/shaders/glsl/inner_glow.glsl
+index bc74721..14b1764 100644
+--- a/src/render/shaders/glsl/inner_glow.glsl
++++ b/src/render/shaders/glsl/inner_glow.glsl
+@@ -7,6 +7,7 @@
+ 
+ #include "cm_helpers.glsl"
+ #include "gradient.glsl"
++#include "rounding.glsl"
+ 
+ float innerGlowAlpha(float distFromEdge, float range, float glowPower) {
+     if (distFromEdge >= range)
+@@ -18,16 +19,12 @@ float innerGlowAlpha(float distFromEdge, float range, float glowPower) {
+     return pow(1.0 - distFromEdge / range, glowPower);
+ }
+ 
+-float innerGlowModifiedLength(vec2 a, float roundingPower) {
+-    return pow(pow(abs(a.x), roundingPower) + pow(abs(a.y), roundingPower), 1.0 / roundingPower);
+-}
+-
+ float innerGlowSmin(float a, float b, float k) {
+     float h = max(k - abs(a - b), 0.0) / k;
+     return min(a, b) - h * h * h * k * (1.0 / 6.0);
+ }
+ 
+-vec4 getInnerGlow(vec4 pixColor, vec4 colorSRGB, vec2 v_texcoord, float radius, float roundingPower, vec2 topLeft, vec2 fullSize, float range, float glowPower, vec2 bottomRight,
++vec4 getInnerGlow(vec4 pixColor, vec4 colorSRGB, vec2 v_texcoord, vec4 radii, float roundingPower, vec2 topLeft, vec2 fullSize, float range, float glowPower, vec2 bottomRight,
+                   int gradientLength, vec4 gradient[10], float angle, int gradient2Length, vec4 gradient2[10], float angle2, float gradientLerp, float alpha) {
+     vec2 pixCoord = fullSize * v_texcoord;
+ 
+@@ -35,16 +32,19 @@ vec4 getInnerGlow(vec4 pixColor, vec4 colorSRGB, vec2 v_texcoord, float radius,
+         pixColor = getColorForCoord(v_texcoord, gradientLength, gradient, angle, gradient2Length, gradient2, angle2, gradientLerp);
+     pixColor.a *= alpha;
+ 
+-    // clip to the rounded rectangle shape using actual SDF
+-    vec2  center  = fullSize * 0.5;
+-    vec2  p       = abs(pixCoord - center);
+-    vec2  q       = p - (center - vec2(radius));
+-    vec2  qc      = max(q, vec2(0.0));
+-    float cornerD = (qc.x > 0.0 || qc.y > 0.0) ? innerGlowModifiedLength(qc, roundingPower) : 0.0;
+-    float sdfDist = cornerD + min(max(q.x, q.y), 0.0) - radius;
++    // Match the border's inner corner contour and antialiasing.
++    vec2  cornerCoord = pixCoord - fullSize * 0.5;
++    float radius      = cornerRadius(radii, cornerCoord);
++    cornerCoord       = abs(cornerCoord) - (fullSize * 0.5 - radius);
++    cornerCoord      += vec2(1.0) / fullSize;
+ 
+-    if (sdfDist > 0.0)
+-        discard;
++    if (radius > 0.0 && min(cornerCoord.x, cornerCoord.y) > 0.0) {
++        float dist = distanceWithRounding(cornerCoord, roundingPower);
++        if (dist > radius + SMOOTHING_CONSTANT)
++            discard;
++
++        pixColor.a *= 1.0 - smoothstep(radius - SMOOTHING_CONSTANT, radius + SMOOTHING_CONSTANT, dist);
++    }
+ 
+     // smooth-min of edge distances for rounded glow contours
+     float distT = pixCoord.y;
+diff --git a/src/render/shaders/glsl/quad.frag b/src/render/shaders/glsl/quad.frag
+index 46d42a8..1e2cad7 100644
+--- a/src/render/shaders/glsl/quad.frag
++++ b/src/render/shaders/glsl/quad.frag
+@@ -9,7 +9,7 @@ in vec4   v_color;
+ 
+ uniform vec4 colorSRGB;
+ #if USE_ROUNDING
+-uniform float radius;
++uniform vec4  radius;
+ uniform float roundingPower;
+ uniform vec2  topLeft;
+ uniform vec2  fullSize;
+diff --git a/src/render/shaders/glsl/rounding.glsl b/src/render/shaders/glsl/rounding.glsl
+index 64c6bcb..dcd147c 100644
+--- a/src/render/shaders/glsl/rounding.glsl
++++ b/src/render/shaders/glsl/rounding.glsl
+@@ -8,14 +8,20 @@ float distanceWithRounding(vec2 coords, float roundingPower) {
+     return pow(pow(coords.x, roundingPower) + pow(coords.y, roundingPower), 1.0 / roundingPower);
+ }
+ 
+-vec4 rounding(vec4 color, float radius, float roundingPower, vec2 topLeft, vec2 fullSize) {
++float cornerRadius(vec4 radii, vec2 position) {
++    vec2 row = mix(radii.xy, radii.wz, step(0.0, position.y));
++    return mix(row.x, row.y, step(0.0, position.x));
++}
++
++vec4 rounding(vec4 color, vec4 radii, float roundingPower, vec2 topLeft, vec2 fullSize) {
+     vec2 pixCoord = vec2(gl_FragCoord);
+     pixCoord -= topLeft + fullSize * 0.5;
++    float radius = cornerRadius(radii, pixCoord);
+     pixCoord *= vec2(lessThan(pixCoord, vec2(0.0))) * -2.0 + 1.0;
+     pixCoord -= fullSize * 0.5 - radius;
+     pixCoord += vec2(1.0, 1.0) / fullSize; // center the pix don't make it top-left
+ 
+-    if (pixCoord.x + pixCoord.y > radius) {
++    if (radius > 0.0 && pixCoord.x + pixCoord.y > radius) {
+         float dist = distanceWithRounding(pixCoord, roundingPower);
+ 
+         if (dist > radius + SMOOTHING_CONSTANT)
+@@ -28,4 +34,4 @@ vec4 rounding(vec4 color, float radius, float roundingPower, vec2 topLeft, vec2
+ 
+     return color;
+ }
+-#endif
+\ No newline at end of file
++#endif
+diff --git a/src/render/shaders/glsl/shadow.frag b/src/render/shaders/glsl/shadow.frag
+index e9c201a..2287675 100644
+--- a/src/render/shaders/glsl/shadow.frag
++++ b/src/render/shaders/glsl/shadow.frag
+@@ -14,11 +14,11 @@ uniform vec2  bottomRight;
+ uniform vec2  windowTopLeft;
+ uniform vec2  windowBottomRight;
+ uniform vec2  fullSize;
+-uniform float radius;
++uniform vec4  radius;
+ uniform float roundingPower;
+ uniform float range;
+ uniform float shadowPower;
+-uniform float thick;
++uniform vec4  thick;
+ 
+ // Gradients are in OkLabA!!!! {l, a, b, alpha}
+ uniform vec4  gradient[10];
+diff --git a/src/render/shaders/glsl/shadow.glsl b/src/render/shaders/glsl/shadow.glsl
+index 90e1d57..4e87df7 100644
+--- a/src/render/shaders/glsl/shadow.glsl
++++ b/src/render/shaders/glsl/shadow.glsl
+@@ -26,10 +26,11 @@ float modifiedLength(vec2 a, float roundingPower) {
+     return pow(pow(abs(a.x), roundingPower) + pow(abs(a.y), roundingPower), 1.0 / roundingPower);
+ }
+ 
+-bool pointInRoundedRect(vec2 pixCoord, vec2 tl, vec2 br, float radius, float roundingPower) {
++bool pointInRoundedRect(vec2 pixCoord, vec2 tl, vec2 br, vec4 radii, float roundingPower) {
+     if (pixCoord.x < tl.x || pixCoord.x > br.x || pixCoord.y < tl.y || pixCoord.y > br.y)
+         return false;
+ 
++    float radius = cornerRadius(radii, pixCoord - (tl + br) * 0.5);
+     if (radius <= 0.0)
+         return true;
+ 
+@@ -56,20 +57,23 @@ vec4[2]
+ #else
+ vec4
+ #endif
+-    getShadow(vec4 pixColor, vec4 colorSRGB, vec2 v_texcoord, float borderRadius, float roundingPower, vec2 topLeft, vec2 fullSize, float range, float shadowPower,
+-              vec2 bottomRight, vec2 windowTopLeft, vec2 windowBottomRight, float windowRadius, int gradientLength, vec4 gradient[10], float angle, int gradient2Length,
+-              vec4 gradient2[10], float angle2, float gradientLerp, float alpha
++    getShadow(vec4 pixColor, vec4 colorSRGB, vec2 v_texcoord, vec4 borderRadii, float roundingPower, vec2 topLeft, vec2 fullSize, float range, float shadowPower, vec2 bottomRight,
++              vec2 windowTopLeft, vec2 windowBottomRight, vec4 windowRadius, int gradientLength, vec4 gradient[10], float angle, int gradient2Length, vec4 gradient2[10],
++              float angle2, float gradientLerp, float alpha
+ #if USE_CM
+               ,
+               int srcTF
+ #endif
+     ) {
+-    float radius        = range + borderRadius;
+     float originalAlpha = pixColor[3];
+ 
+     bool  done = false;
+ 
+     vec2  pixCoord = fullSize * v_texcoord;
++    float borderRadius  = cornerRadius(borderRadii, pixCoord - (topLeft + bottomRight) * 0.5);
++    vec2  cornerTL      = topLeft + vec2(borderRadius);
++    vec2  cornerBR      = bottomRight - vec2(borderRadius);
++    float falloffRadius = range + borderRadius;
+ 
+     if (gradientLength > 0 || gradient2Length > 0)
+         pixColor = getColorForCoord(v_texcoord, gradientLength, gradient, angle, gradient2Length, gradient2, angle2, gradientLerp);
+@@ -78,24 +82,24 @@ vec4
+ 
+     // ok, now we check the distance to a border.
+     // corners
+-    if (pixCoord[0] < topLeft[0]) {
+-        if (pixCoord[1] < topLeft[1]) {
++    if (pixCoord[0] < cornerTL[0]) {
++        if (pixCoord[1] < cornerTL[1]) {
+             // top left
+-            pixColor[3] = pixColor[3] * pixAlphaRoundedDistance(modifiedLength(pixCoord - topLeft, roundingPower), radius, range, shadowPower);
++            pixColor[3] = pixColor[3] * pixAlphaRoundedDistance(modifiedLength(pixCoord - cornerTL, roundingPower), falloffRadius, range, shadowPower);
+             done        = true;
+-        } else if (pixCoord[1] > bottomRight[1]) {
++        } else if (pixCoord[1] > cornerBR[1]) {
+             // bottom left
+-            pixColor[3] = pixColor[3] * pixAlphaRoundedDistance(modifiedLength(pixCoord - vec2(topLeft[0], bottomRight[1]), roundingPower), radius, range, shadowPower);
++            pixColor[3] = pixColor[3] * pixAlphaRoundedDistance(modifiedLength(pixCoord - vec2(cornerTL[0], cornerBR[1]), roundingPower), falloffRadius, range, shadowPower);
+             done        = true;
+         }
+-    } else if (pixCoord[0] > bottomRight[0]) {
+-        if (pixCoord[1] < topLeft[1]) {
++    } else if (pixCoord[0] > cornerBR[0]) {
++        if (pixCoord[1] < cornerTL[1]) {
+             // top right
+-            pixColor[3] = pixColor[3] * pixAlphaRoundedDistance(modifiedLength(pixCoord - vec2(bottomRight[0], topLeft[1]), roundingPower), radius, range, shadowPower);
++            pixColor[3] = pixColor[3] * pixAlphaRoundedDistance(modifiedLength(pixCoord - vec2(cornerBR[0], cornerTL[1]), roundingPower), falloffRadius, range, shadowPower);
+             done        = true;
+-        } else if (pixCoord[1] > bottomRight[1]) {
++        } else if (pixCoord[1] > cornerBR[1]) {
+             // bottom right
+-            pixColor[3] = pixColor[3] * pixAlphaRoundedDistance(modifiedLength(pixCoord - bottomRight, roundingPower), radius, range, shadowPower);
++            pixColor[3] = pixColor[3] * pixAlphaRoundedDistance(modifiedLength(pixCoord - cornerBR, roundingPower), falloffRadius, range, shadowPower);
+             done        = true;
+         }
+     }
+diff --git a/src/render/shaders/glsl/surface.frag b/src/render/shaders/glsl/surface.frag
+index ceeab12..a438b7d 100644
+--- a/src/render/shaders/glsl/surface.frag
++++ b/src/render/shaders/glsl/surface.frag
+@@ -30,13 +30,13 @@ uniform vec3 tint;
+ #endif
+ 
+ #if USE_ROUNDING
+-uniform float radius;
++uniform vec4  radius;
+ uniform float roundingPower;
+ uniform vec2  topLeft;
+ uniform vec2  fullSize;
+ #include "rounding.glsl"
+ #else
+-const float radius        = 0.0;
++const vec4  radius        = vec4(0.0);
+ const float roundingPower = 2.0;
+ #endif
+ 
+diff --git a/tests/config/lua/Corners.cpp b/tests/config/lua/Corners.cpp
+new file mode 100644
+index 0000000..0eff6ba
+--- /dev/null
++++ b/tests/config/lua/Corners.cpp
+@@ -0,0 +1,176 @@
++#include <config/lua/types/LuaConfigCorners.hpp>
++#include <config/lua/types/LuaConfigCssGap.hpp>
++#include <config/lua/types/LuaConfigInt.hpp>
++
++#include <gtest/gtest.h>
++
++extern "C" {
++#include <lauxlib.h>
++}
++
++using namespace Config;
++using namespace Config::Lua;
++
++class CConfigLuaCorners : public testing::Test {
++  protected:
++    void SetUp() override {
++        m_lua = luaL_newstate();
++    }
++
++    void TearDown() override {
++        lua_close(m_lua);
++    }
++
++    lua_State* m_lua = nullptr;
++};
++
++TEST_F(CConfigLuaCorners, scalarAcceptanceMatchesOldIntegerOption) {
++    for (const auto expression : {"0", "100", "true", "false", "-1", "101", "1.0", "1.5", "'4'", "nil"}) {
++        SCOPED_TRACE(expression);
++        CLuaConfigCorners corners(0, 0, 100);
++        CLuaConfigInt     integer(0, 0, 100);
++        ASSERT_EQ(luaL_dostring(m_lua, std::format("return {}", expression).c_str()), LUA_OK);
++        const auto expected = integer.parse(m_lua);
++        EXPECT_EQ(corners.parse(m_lua).errorCode, expected.errorCode);
++        EXPECT_EQ(lua_gettop(m_lua), 1);
++        if (expected.errorCode == PARSE_ERROR_OK) {
++            EXPECT_TRUE(corners.parsed().isUniform());
++            EXPECT_EQ(corners.parsed().m_topLeft, integer.parsed());
++            corners.push(m_lua);
++            EXPECT_TRUE(lua_isinteger(m_lua, -1));
++            EXPECT_EQ(lua_tointeger(m_lua, -1), integer.parsed());
++            lua_pop(m_lua, 1);
++        }
++        lua_pop(m_lua, 1);
++    }
++}
++
++TEST_F(CConfigLuaCorners, namedFieldsMapClockwiseAndRoundTrip) {
++    CLuaConfigCorners corners(0, 0, 100);
++    ASSERT_EQ(luaL_dostring(m_lua, "return {top_left = 1, top_right = 2, bottom_right = 3, bottom_left = 4}"), LUA_OK);
++    ASSERT_EQ(corners.parse(m_lua).errorCode, PARSE_ERROR_OK);
++    EXPECT_EQ(lua_gettop(m_lua), 1);
++    lua_pop(m_lua, 1);
++    EXPECT_EQ(corners.toString(), "1 2 3 4");
++    corners.push(m_lua);
++    ASSERT_TRUE(lua_istable(m_lua, -1));
++    int64_t expected = 1;
++    for (const auto field : {"top_left", "top_right", "bottom_right", "bottom_left"}) {
++        lua_getfield(m_lua, -1, field);
++        EXPECT_TRUE(lua_isinteger(m_lua, -1));
++        EXPECT_EQ(lua_tointeger(m_lua, -1), expected++);
++        lua_pop(m_lua, 1);
++    }
++    for (const auto field : {"top", "right", "bottom", "left"}) {
++        lua_getfield(m_lua, -1, field);
++        EXPECT_TRUE(lua_isnil(m_lua, -1));
++        lua_pop(m_lua, 1);
++    }
++    CLuaConfigCorners copy(0);
++    EXPECT_EQ(copy.parse(m_lua).errorCode, PARSE_ERROR_OK);
++    EXPECT_EQ(lua_gettop(m_lua), 1);
++    EXPECT_EQ(copy.toString(), "1 2 3 4");
++}
++
++TEST_F(CConfigLuaCorners, namedFieldsAcceptIntegerConvertibleValues) {
++    CLuaConfigCorners corners(0, 0, 100);
++    ASSERT_EQ(luaL_dostring(m_lua, "return {top_left = '1', top_right = 2.0, bottom_right = '3.0', bottom_left = 4}"), LUA_OK);
++    ASSERT_EQ(corners.parse(m_lua).errorCode, PARSE_ERROR_OK);
++    EXPECT_EQ(lua_gettop(m_lua), 1);
++    EXPECT_EQ(corners.toString(), "1 2 3 4");
++}
++
++TEST_F(CConfigLuaCorners, omittedFieldsResetToZeroAndEqualFieldsPushScalar) {
++    CLuaConfigCorners corners(9, 0, 100);
++    ASSERT_EQ(luaL_dostring(m_lua, "return {top_right = 100}"), LUA_OK);
++    ASSERT_EQ(corners.parse(m_lua).errorCode, PARSE_ERROR_OK);
++    EXPECT_EQ(corners.toString(), "0 100 0 0");
++    lua_pop(m_lua, 1);
++
++    ASSERT_EQ(luaL_dostring(m_lua, "return {}"), LUA_OK);
++    ASSERT_EQ(corners.parse(m_lua).errorCode, PARSE_ERROR_OK);
++    EXPECT_EQ(corners.toString(), "0");
++    lua_pop(m_lua, 1);
++
++    ASSERT_EQ(luaL_dostring(m_lua, "return {top_left = 4, top_right = 4, bottom_right = 4, bottom_left = 4}"), LUA_OK);
++    ASSERT_EQ(corners.parse(m_lua).errorCode, PARSE_ERROR_OK);
++    lua_pop(m_lua, 1);
++    corners.push(m_lua);
++    EXPECT_TRUE(lua_isinteger(m_lua, -1));
++    EXPECT_EQ(lua_tointeger(m_lua, -1), 4);
++    lua_pop(m_lua, 1);
++
++    corners.reset();
++    corners.push(m_lua);
++    EXPECT_TRUE(lua_isinteger(m_lua, -1));
++    EXPECT_EQ(lua_tointeger(m_lua, -1), 9);
++}
++
++TEST_F(CConfigLuaCorners, invalidValuesAndKeysPreserveDataSetFlagAndStack) {
++    lua_pushliteral(m_lua, "sentinel");
++    for (const bool setByUser : {false, true}) {
++        CLuaConfigCorners corners(7, 0, 100);
++        if (setByUser) {
++            ASSERT_EQ(luaL_dostring(m_lua, "return {top_left = 1, top_right = 2, bottom_right = 3, bottom_left = 4}"), LUA_OK);
++            ASSERT_EQ(corners.parse(m_lua).errorCode, PARSE_ERROR_OK);
++            lua_pop(m_lua, 1);
++        }
++
++        for (const auto expression : {
++                 "-1",
++                 "101",
++                 "'bad'",
++                 "{top_left = 1, top_right = 2, bottom_right = 3, bottom_left = -1}",
++                 "{top_left = 1, top_right = 101}",
++                 "{top_left = 1, bottom_right = 'bad'}",
++                 "{bottom_left = 0.5}",
++                 "{bottom_left = -0.5}",
++                 "{bottom_left = 1e100}",
++                 "{bottom_left = true}",
++                 "{1, 2, 3, 4}",
++                 "{[5] = 4, top_left = 1}",
++                 "{['1'] = 4}",
++                 "{[true] = 4}",
++                 "{top = 1}",
++                 "{right = 2}",
++                 "{bottom = 3}",
++                 "{left = 4}",
++                 "{unknown = 5}",
++                 "{top_left = 8, top_right = 9, bottom_right = 10, bottom_left = 11, unknown = 5}",
++             }) {
++            SCOPED_TRACE(expression);
++            SCOPED_TRACE(setByUser);
++            ASSERT_EQ(luaL_dostring(m_lua, std::format("return {}", expression).c_str()), LUA_OK);
++            EXPECT_NE(corners.parse(m_lua).errorCode, PARSE_ERROR_OK);
++            ASSERT_EQ(lua_gettop(m_lua), 2);
++            EXPECT_STREQ(lua_tostring(m_lua, -2), "sentinel");
++            EXPECT_EQ(corners.toString(), setByUser ? "1 2 3 4" : "7");
++            EXPECT_EQ(corners.setByUser(), setByUser);
++            lua_pop(m_lua, 1);
++        }
++    }
++}
++
++TEST_F(CConfigLuaCorners, unboundedCornersPreserveSignedAndLargeIntegers) {
++    CLuaConfigCorners corners(0);
++    ASSERT_EQ(luaL_dostring(m_lua, "return {top_left = -20, top_right = 200, bottom_right = 9223372036854775807, bottom_left = -9223372036854775807 - 1}"), LUA_OK);
++    ASSERT_EQ(corners.parse(m_lua).errorCode, PARSE_ERROR_OK);
++    EXPECT_EQ(lua_gettop(m_lua), 1);
++    EXPECT_EQ(corners.toString(), "-20 200 9223372036854775807 -9223372036854775808");
++    lua_pop(m_lua, 1);
++
++    corners.push(m_lua);
++    CLuaConfigCorners copy(0);
++    ASSERT_EQ(copy.parse(m_lua).errorCode, PARSE_ERROR_OK);
++    EXPECT_EQ(copy.toString(), corners.toString());
++}
++
++TEST_F(CConfigLuaCorners, genericGapsKeepNegativeValuesAndTableOutput) {
++    CLuaConfigCssGap gaps(0);
++    ASSERT_EQ(luaL_dostring(m_lua, "return {top = -1, right = -2, bottom = -3, left = -4}"), LUA_OK);
++    ASSERT_EQ(gaps.parse(m_lua).errorCode, PARSE_ERROR_OK);
++    EXPECT_EQ(gaps.toString(), "-1 -2 -3 -4");
++    gaps.reset();
++    gaps.push(m_lua);
++    EXPECT_TRUE(lua_istable(m_lua, -1));
++}
+diff --git a/tests/config/lua/LuaConfigUtils.cpp b/tests/config/lua/LuaConfigUtils.cpp
+index 180dfd8..ee5140a 100644
+--- a/tests/config/lua/LuaConfigUtils.cpp
++++ b/tests/config/lua/LuaConfigUtils.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <config/lua/types/LuaConfigBool.hpp>
+ #include <config/lua/types/LuaConfigColor.hpp>
++#include <config/lua/types/LuaConfigCorners.hpp>
+ #include <config/lua/types/LuaConfigCssGap.hpp>
+ #include <config/lua/types/LuaConfigFloat.hpp>
+ #include <config/lua/types/LuaConfigFontWeight.hpp>
+@@ -12,6 +13,7 @@
+ 
+ #include <config/values/types/BoolValue.hpp>
+ #include <config/values/types/ColorValue.hpp>
++#include <config/values/types/CornersValue.hpp>
+ #include <config/values/types/CssGapValue.hpp>
+ #include <config/values/types/FloatValue.hpp>
+ #include <config/values/types/FontWeightValue.hpp>
+@@ -119,6 +121,55 @@ TEST(ConfigLuaUtils, fromGenericValueReturnsNullForUnsupportedType) {
+     EXPECT_EQ(out.get(), nullptr);
+ }
+ 
++TEST(ConfigLuaUtils, cornersDispatchUsesTypeAndCopiesArbitraryBounds) {
++    CLuaState  state;
++    const auto lua     = state.get();
++    const auto refresh = Supplementary::REFRESH_WINDOW_STATES | Supplementary::REFRESH_BLUR_FB;
++    const auto source  = makeShared<Values::CCornersValue>("arbitrary:corners", "", -10, Values::SCornersValueOptions{.min = -20, .max = 200, .refresh = refresh});
++    const auto out     = fromGenericValue(source);
++    ASSERT_NE(out.get(), nullptr);
++    const auto value = dynamic_cast<CLuaConfigCorners*>(out.get());
++    ASSERT_NE(value, nullptr);
++    EXPECT_EQ(out->refreshBits(), refresh);
++    EXPECT_EQ(*out->underlying(), typeid(CCornersData));
++
++    for (const auto bound : {-20, 200}) {
++        lua_pushinteger(lua, bound);
++        ASSERT_EQ(value->parse(lua).errorCode, PARSE_ERROR_OK);
++        EXPECT_TRUE(value->parsed().isUniform());
++        EXPECT_EQ(value->parsed().m_topLeft, bound);
++        EXPECT_EQ(lua_gettop(lua), 1);
++        lua_pop(lua, 1);
++    }
++
++    ASSERT_EQ(luaL_dostring(lua, "return {top_left = -20, top_right = 200, bottom_right = -10, bottom_left = 150}"), LUA_OK);
++    ASSERT_EQ(value->parse(lua).errorCode, PARSE_ERROR_OK);
++    lua_pop(lua, 1);
++    EXPECT_EQ(value->toString(), "-20 200 -10 150");
++
++    for (const auto bound : {-21, 201}) {
++        lua_pushinteger(lua, bound);
++        EXPECT_EQ(value->parse(lua).errorCode, PARSE_ERROR_OUT_OF_RANGE);
++        EXPECT_EQ(lua_gettop(lua), 1);
++        EXPECT_EQ(value->toString(), "-20 200 -10 150");
++        lua_pop(lua, 1);
++
++        for (const auto field : {"top_left", "top_right", "bottom_right", "bottom_left"}) {
++            SCOPED_TRACE(field);
++            ASSERT_EQ(luaL_dostring(lua, std::format("return {{{} = {}}}", field, bound).c_str()), LUA_OK);
++            EXPECT_EQ(value->parse(lua).errorCode, PARSE_ERROR_OUT_OF_RANGE);
++            EXPECT_EQ(lua_gettop(lua), 1);
++            EXPECT_EQ(value->toString(), "-20 200 -10 150");
++            lua_pop(lua, 1);
++        }
++    }
++
++    value->reset();
++    value->push(lua);
++    EXPECT_TRUE(lua_isinteger(lua, -1));
++    EXPECT_EQ(lua_tointeger(lua, -1), -10);
++}
++
+ TEST(ConfigLuaUtils, fromGenericValueCopiesRefreshBits) {
+     const auto REFRESH = Config::Supplementary::REFRESH_LAYOUTS | Config::Supplementary::REFRESH_WINDOW_STATES;
+ 
+@@ -138,6 +189,7 @@ TEST(ConfigValues, valueOptionsCopyDeprecationNotice) {
+ 
+     checkNotice(*makeShared<Values::CBoolValue>("a", "", false, Values::SBoolValueOptions{.deprecationNotice = NOTICE}));
+     checkNotice(*makeShared<Values::CColorValue>("a", "", 0, Values::SColorValueOptions{.deprecationNotice = NOTICE}));
++    checkNotice(*makeShared<Values::CCornersValue>("a", "", 0, Values::SCornersValueOptions{.deprecationNotice = NOTICE}));
+     checkNotice(*makeShared<Values::CCssGapValue>("a", "", 0, Values::SCssGapValueOptions{.deprecationNotice = NOTICE}));
+     checkNotice(*makeShared<Values::CFloatValue>("a", "", 0.F, Values::SFloatValueOptions{.deprecationNotice = NOTICE}));
+     checkNotice(*makeShared<Values::CFontWeightValue>("a", "", 400, Values::SFontWeightValueOptions{.deprecationNotice = NOTICE}));
+diff --git a/tests/config/shared/Rounding.cpp b/tests/config/shared/Rounding.cpp
+new file mode 100644
+index 0000000..4ac8adc
+--- /dev/null
++++ b/tests/config/shared/Rounding.cpp
+@@ -0,0 +1,88 @@
++#include <config/shared/rounding/Rounding.hpp>
++#include <config/shared/complex/CornersData.hpp>
++
++#include <gtest/gtest.h>
++#include <array>
++#include <limits>
++
++using namespace Config;
++
++TEST(ConfigRounding, rawParsingExpandsCssShorthandClockwise) {
++    const std::array cases = {
++        std::pair{"4", "4"},
++        std::pair{"1 2", "1 2 1 2"},
++        std::pair{"1 2 3", "1 2 3 2"},
++        std::pair{" 1\t2  3\n4 ", "1 2 3 4"},
++        std::pair{"0x10", "16"},
++        std::pair{"101 102 103 104", "101 102 103 104"},
++        std::pair{"9223372036854775807", "9223372036854775807"},
++    };
++    for (const auto& [raw, expanded] : cases) {
++        SCOPED_TRACE(raw);
++        const auto parsed = Rounding::parse(raw);
++        ASSERT_TRUE(parsed.has_value());
++        EXPECT_EQ(parsed->toString(), expanded);
++    }
++}
++
++TEST(ConfigRounding, rawParsingRejectsMalformedOrNegativeComponents) {
++    for (const auto raw : {"", " ", "1 2 3 4 5", "1 2 bad 4", "1.5", "1px", "-1", "1 2 -3 4", "9223372036854775808", "-9223372036854775809", "true", "+-1", "++1"}) {
++        SCOPED_TRACE(raw);
++        EXPECT_FALSE(Rounding::parse(raw).has_value());
++    }
++}
++
++TEST(ConfigRounding, setPropRejectsOutOfRangeComponents) {
++    for (const auto raw : {"-1 20 -3 40", "-5", "101", "1 2 3 101"}) {
++        SCOPED_TRACE(raw);
++        EXPECT_FALSE(Rounding::parseProp(raw, CCornersData(5)).has_value());
++    }
++
++    const auto parsed = Rounding::parseProp("0 20 30 100", CCornersData(5));
++    ASSERT_TRUE(parsed.has_value());
++    EXPECT_EQ(parsed->toString(), "0 20 30 100");
++}
++
++TEST(ConfigRounding, relativeSetPropClampsSignedDeltaToRange) {
++    const auto increased = Rounding::parseProp("relative +5", CCornersData(1, 2, 30, 98));
++    ASSERT_TRUE(increased.has_value());
++    EXPECT_EQ(increased->toString(), "6 7 35 100");
++
++    const auto decreased = Rounding::parseProp("relative -8", *increased);
++    ASSERT_TRUE(decreased.has_value());
++    EXPECT_EQ(decreased->toString(), "0 0 27 92");
++
++    const auto minimum = Rounding::parseProp("relative -9223372036854775808", CCornersData(100));
++    ASSERT_TRUE(minimum.has_value());
++    EXPECT_EQ(minimum->toString(), "0");
++
++    const auto maximum = Rounding::parseProp("relative 9223372036854775807", CCornersData(0));
++    ASSERT_TRUE(maximum.has_value());
++    EXPECT_EQ(maximum->toString(), "100");
++
++    // window rules can carry radii above the set_prop range
++    const auto unbounded = Rounding::parseProp("relative 1", CCornersData(std::numeric_limits<int64_t>::max()));
++    ASSERT_TRUE(unbounded.has_value());
++    EXPECT_EQ(unbounded->toString(), "100");
++}
++
++TEST(ConfigRounding, setPropFailureLeavesAllComponentsUntouched) {
++    const CCornersData current(1, 2, 3, 4);
++    for (const auto raw : {"relative", "relative 1 2", "relative x", "relative 9223372036854775808", "1 2 3 invalid", "1 2 3 9223372036854775808"}) {
++        SCOPED_TRACE(raw);
++        EXPECT_FALSE(Rounding::parseProp(raw, current).has_value());
++        EXPECT_EQ(current.toString(), "1 2 3 4");
++    }
++}
++
++TEST(ConfigRounding, serializationPreservesUniformScalarAndRawIntegers) {
++    EXPECT_TRUE(CCornersData(4).isUniform());
++    EXPECT_EQ(CCornersData(4).toString(), "4");
++    EXPECT_EQ(CCornersData(4).toJson(), "4");
++    EXPECT_TRUE(CCornersData(4, 4, 4, 4).isUniform());
++    EXPECT_EQ(CCornersData(4, 4, 4, 4).toString(), "4");
++    EXPECT_FALSE(CCornersData(1, 2, 3, 400).isUniform());
++    EXPECT_EQ(CCornersData(1, 2, 3, 400).toString(), "1 2 3 400");
++    EXPECT_EQ(CCornersData(1, 2, 3, 400).toJson(), "[1,2,3,400]");
++    EXPECT_EQ(CCornersData(std::numeric_limits<int64_t>::max()).toJson(), "9223372036854775807");
++}
+diff --git a/tests/desktop/rule/WindowRounding.cpp b/tests/desktop/rule/WindowRounding.cpp
+new file mode 100644
+index 0000000..60b31d3
+--- /dev/null
++++ b/tests/desktop/rule/WindowRounding.cpp
+@@ -0,0 +1,29 @@
++#include <desktop/rule/windowRule/WindowRule.hpp>
++
++#include <gtest/gtest.h>
++
++using namespace Desktop::Rule;
++
++TEST(WindowRuleRounding, storesRawCornerValuesWithoutLuaUpperBound) {
++    CWindowRule rule;
++    ASSERT_TRUE(rule.addEffect(WINDOW_RULE_EFFECT_ROUNDING, "101 202 303 404").has_value());
++    ASSERT_EQ(rule.effects().size(), 1);
++    const auto& effect = rule.effects().back();
++    ASSERT_TRUE(std::holds_alternative<Config::CCornersData>(effect.value));
++    EXPECT_EQ(std::get<Config::CCornersData>(effect.value).toString(), "101 202 303 404");
++
++    for (const auto raw : {"-1", "1 2 -3 4", "1 2 3 nope", "9223372036854775808"}) {
++        EXPECT_FALSE(rule.addEffect(WINDOW_RULE_EFFECT_ROUNDING, raw).has_value());
++        EXPECT_EQ(rule.effects().size(), 1);
++    }
++}
++
++TEST(WindowRuleRounding, scalarRuleExpandsAndPowerRemainsScalar) {
++    CWindowRule rule;
++    ASSERT_TRUE(rule.addEffect(WINDOW_RULE_EFFECT_ROUNDING, "7").has_value());
++    const auto& corners = std::get<Config::CCornersData>(rule.effects().back().value);
++    EXPECT_TRUE(corners.isUniform());
++    EXPECT_EQ(corners.toString(), "7");
++    ASSERT_TRUE(rule.addEffect(WINDOW_RULE_EFFECT_ROUNDING_POWER, "4").has_value());
++    EXPECT_FLOAT_EQ(std::get<float>(rule.effects().back().value), 4.F);
++}
+diff --git a/tests/desktop/view/WindowCornerGeometry.cpp b/tests/desktop/view/WindowCornerGeometry.cpp
+new file mode 100644
+index 0000000..38ca39f
+--- /dev/null
++++ b/tests/desktop/view/WindowCornerGeometry.cpp
+@@ -0,0 +1,95 @@
++#include <desktop/view/window/WindowCornerGeometry.hpp>
++#include <hyprutils/math/Vector2D.hpp>
++
++#include <gtest/gtest.h>
++
++using namespace Desktop::View;
++using Math::SCornerRadii;
++using Hyprutils::Math::Vector2D;
++
++TEST(WindowCornerGeometry, UniformRadiiRespectCurrentBounds) {
++    const SCornerRadii RAW{80};
++
++    EXPECT_EQ(effectiveWindowRounding(RAW, 2.F, {100, 20}), SCornerRadii{10});
++    EXPECT_EQ(effectiveWindowRounding(RAW, 2.F, {20, 100}), SCornerRadii{10});
++    EXPECT_EQ(effectiveWindowRounding(RAW, 2.F, {100, 100}), SCornerRadii{50});
++}
++
++TEST(WindowCornerGeometry, ClampFollowsPowerAndPrecedesInsets) {
++    const auto RADII = effectiveWindowRounding(SCornerRadii{80}, 1.F, {100, 20});
++
++    EXPECT_EQ(RADII, SCornerRadii{10});
++    EXPECT_EQ(RADII.inset(1), SCornerRadii{9});
++    EXPECT_EQ(RADII.expanded(2), SCornerRadii{12});
++    EXPECT_EQ(effectiveWindowRounding(SCornerRadii{3}, 2.5F, {100, 20}), SCornerRadii{3.75F});
++}
++
++TEST(WindowCornerGeometry, AsymmetricFractionalPowerPreservesSquareCorners) {
++    const SCornerRadii RAW{0, 3, 40, 100};
++
++    EXPECT_EQ(effectiveWindowRounding(RAW, 2.5F, {200, 80}), (SCornerRadii{0, 3.75F, 40, 40}));
++    EXPECT_EQ(effectiveWindowRounding(RAW, 2.5F, {101.5, 31.5}), (SCornerRadii{0, 3.75F, 15.75F, 15.75F}));
++}
++
++TEST(WindowCornerGeometry, PixelBoundsClampDerivedRadiiWithoutReusingRawValues) {
++    const auto BASE   = effectiveWindowRounding(SCornerRadii{0, 80, 4, 100}, 2.F, {100.0, 20.5});
++    const auto PIXELS = BASE * 1.5F;
++
++    EXPECT_EQ(PIXELS.inset(1).clamped({150, 31}), (SCornerRadii{0, 14.375F, 5, 14.375F}));
++    EXPECT_EQ(PIXELS.expanded(3).clamped({156, 36}), (SCornerRadii{0, 18, 9, 18}));
++}
++
++TEST(WindowCornerGeometry, ResizeRecomputesWithoutChangingRawRadii) {
++    const SCornerRadii RAW{0, 3, 40, 100};
++    const auto         ORIGINAL = RAW;
++    const auto         LARGE    = effectiveWindowRounding(RAW, 2.5F, {400, 400});
++
++    EXPECT_EQ(LARGE, (SCornerRadii{0, 3.75F, 50, 125}));
++    EXPECT_EQ(effectiveWindowRounding(RAW, 2.5F, {30, 300}), (SCornerRadii{0, 3.75F, 15, 15}));
++    EXPECT_EQ(effectiveWindowRounding(RAW, 2.5F, {0, 300}), SCornerRadii{});
++    EXPECT_EQ(effectiveWindowRounding(RAW, 2.5F, {400, 400}), LARGE);
++    EXPECT_EQ(RAW, ORIGINAL);
++}
++
++TEST(WindowCornerGeometry, HitAndBorderGuardUseClampedGeometry) {
++    const SCornerRadii RAW{80};
++    const Vector2D     LARGE{200, 200};
++    const Vector2D     SMALL{100, 20};
++    const auto         SMALL_RADII = effectiveWindowRounding(RAW, 2.F, SMALL);
++
++    EXPECT_TRUE(isInWindowCorner({5, 5}, LARGE, effectiveWindowRounding(RAW, 2.F, LARGE), 2.F, 0));
++    EXPECT_FALSE(isInWindowCorner({5, 5}, SMALL, SMALL_RADII, 2.F, 0));
++    EXPECT_TRUE(isInWindowCorner({1, 1}, SMALL, SMALL_RADII, 2.F, 9));
++    EXPECT_FALSE(isInWindowCorner({1, 1}, SMALL, SMALL_RADII, 2.F, 10));
++}
++
++TEST(WindowCornerGeometry, BorderGuardUsesOnlyTheSelectedCorner) {
++    const Vector2D     SIZE{200, 120};
++    const SCornerRadii RADII{30, 0, 12, 4};
++
++    EXPECT_TRUE(isInWindowCorner({1, 1}, SIZE, RADII, 2.F, 6));
++    EXPECT_FALSE(isInWindowCorner({199, 1}, SIZE, RADII, 2.F, 6));
++    EXPECT_TRUE(isInWindowCorner({199, 119}, SIZE, RADII, 2.F, 6));
++    EXPECT_FALSE(isInWindowCorner({1, 119}, SIZE, RADII, 2.F, 6));
++    EXPECT_TRUE(isInWindowCorner({1, 119}, SIZE, RADII, 2.F, 3));
++    EXPECT_FALSE(isInWindowCorner({1, 119}, SIZE, RADII, 2.F, 4));
++}
++
++TEST(WindowCornerGeometry, HitTestingRetainsFractionalRadiusAndPower) {
++    const Vector2D SIZE{200, 120};
++
++    EXPECT_TRUE(isInWindowCorner({0.4, 0.4}, SIZE, SCornerRadii{1.5F}, 2.F, 1));
++    EXPECT_FALSE(isInWindowCorner({0.5, 0.5}, SIZE, SCornerRadii{1.5F}, 2.F, 1));
++    EXPECT_TRUE(isInWindowCorner({5, 5}, SIZE, SCornerRadii{20}, 2.F, 0));
++    EXPECT_FALSE(isInWindowCorner({5, 5}, SIZE, SCornerRadii{20}, 2.5F, 0));
++}
++
++TEST(WindowCornerGeometry, StraightEdgesAndInteriorRemainVisible) {
++    const Vector2D     SIZE{200, 120};
++    const SCornerRadii RADII{30, 0, 12, 4};
++
++    EXPECT_FALSE(isInWindowCorner({30, 0}, SIZE, RADII, 2.F, 0));
++    EXPECT_FALSE(isInWindowCorner({200, 108}, SIZE, RADII, 2.F, 0));
++    EXPECT_FALSE(isInWindowCorner({4, 120}, SIZE, RADII, 2.F, 0));
++    EXPECT_FALSE(isInWindowCorner({100, 60}, SIZE, RADII, 2.F, 0));
++}
+diff --git a/tests/helpers/CornerRadii.cpp b/tests/helpers/CornerRadii.cpp
+new file mode 100644
+index 0000000..1b98e91
+--- /dev/null
++++ b/tests/helpers/CornerRadii.cpp
+@@ -0,0 +1,51 @@
++#include <helpers/math/CornerRadii.hpp>
++#include <config/shared/complex/CornersData.hpp>
++#include <hyprutils/math/Vector2D.hpp>
++
++#include <gtest/gtest.h>
++
++using namespace Math;
++using Hyprutils::Math::Vector2D;
++
++TEST(CornerRadii, ConfigFieldsFollowClockwiseCornerOrder) {
++    const SCornerRadii RADII{Config::CCornersData{3, 7, 11, 19}};
++    EXPECT_EQ(RADII.at({0, 0}, {100, 80}), 3.F);
++    EXPECT_EQ(RADII.at({100, 0}, {100, 80}), 7.F);
++    EXPECT_EQ(RADII.at({100, 80}, {100, 80}), 11.F);
++    EXPECT_EQ(RADII.at({0, 80}, {100, 80}), 19.F);
++}
++
++TEST(CornerRadii, ScalingPreservesFractionalPowerAndMonitorScale) {
++    const auto RADII = SCornerRadii{3, 0, 7, 11} * 1.25F * 1.5F;
++    EXPECT_EQ(RADII, (SCornerRadii{5.625F, 0.F, 13.125F, 20.625F}));
++    EXPECT_EQ(RADII / 1.5F, (SCornerRadii{3.75F, 0.F, 8.75F, 13.75F}));
++}
++
++TEST(CornerRadii, ClampUsesSmallerDimensionAndPrecedesInset) {
++    EXPECT_EQ(SCornerRadii{80}.clamped({100, 20}), SCornerRadii{10});
++    EXPECT_EQ(SCornerRadii{80}.clamped({100, 20}).inset(1), SCornerRadii{9});
++    EXPECT_EQ((SCornerRadii{0, 4, 80, -1}.clamped({20, 100})), (SCornerRadii{0, 4, 10, 0}));
++    EXPECT_EQ(SCornerRadii{80}.clamped({0, 20}), SCornerRadii{0});
++    EXPECT_EQ(SCornerRadii{80}.clamped({20, -1}), SCornerRadii{0});
++}
++
++TEST(CornerRadii, BorderExpansionAndInsetPreserveSquareCorners) {
++    const SCornerRadii RADII{0, 0.5F, 5, 10};
++    EXPECT_EQ(RADII.expanded(2), (SCornerRadii{0, 2.5F, 7, 12}));
++    EXPECT_EQ(RADII.inset(1), (SCornerRadii{0, 0, 4, 9}));
++    EXPECT_FALSE(RADII.inset(10).isRounded());
++    EXPECT_EQ(RADII.max(), 10.F);
++}
++
++TEST(CornerRadii, HitTestingUsesSelectedCornerAndFractionalPower) {
++    const Vector2D     SIZE{100, 80};
++    const SCornerRadii RADII{20, 0, 10, 5};
++    EXPECT_TRUE(isInRoundedCorner({1, 1}, SIZE, RADII, 2.F));
++    EXPECT_FALSE(isInRoundedCorner({99, 1}, SIZE, RADII, 2.F));
++    EXPECT_TRUE(isInRoundedCorner({99, 79}, SIZE, RADII, 2.F));
++    EXPECT_TRUE(isInRoundedCorner({0.1, 79.9}, SIZE, RADII, 2.F));
++    EXPECT_FALSE(isInRoundedCorner({20, 1}, SIZE, RADII, 2.F));
++    EXPECT_FALSE(isInRoundedCorner({50, 40}, SIZE, RADII, 2.F));
++    EXPECT_TRUE(isInRoundedCorner({5, 5}, SIZE, RADII, 2.F));
++    EXPECT_FALSE(isInRoundedCorner({5, 5}, SIZE, RADII, 2.5F));
++}
+diff --git a/tests/managers/input/BorderIconDirection.cpp b/tests/managers/input/BorderIconDirection.cpp
+new file mode 100644
+index 0000000..97cc26b
+--- /dev/null
++++ b/tests/managers/input/BorderIconDirection.cpp
+@@ -0,0 +1,86 @@
++#include <managers/input/BorderIconDirection.hpp>
++#include <desktop/view/window/WindowCornerGeometry.hpp>
++#include <hyprutils/math/Vector2D.hpp>
++
++#include <gtest/gtest.h>
++
++using Input::borderIconDirection;
++using Math::SCornerRadii;
++using Hyprutils::Math::Vector2D;
++
++TEST(BorderIconDirection, UniformRoundingKeepsCornerLeewayAndEdgeDirections) {
++    const Vector2D     SIZE{200, 120};
++    const SCornerRadii ROUNDING{22.75F};
++    const struct {
++        Vector2D             point;
++        eBorderIconDirection direction;
++    } CASES[] = {
++        {{33.9, -1.0}, BORDERICON_UP_LEFT},    {{34, -1}, BORDERICON_UP},     {{166, -1}, BORDERICON_UP},    {{166.1, -1.0}, BORDERICON_UP_RIGHT},
++        {{-1.0, 33.9}, BORDERICON_UP_LEFT},    {{-1, 34}, BORDERICON_LEFT},   {{-1, 86}, BORDERICON_LEFT},   {{-1.0, 86.1}, BORDERICON_DOWN_LEFT},
++        {{201.0, 33.9}, BORDERICON_UP_RIGHT},  {{201, 34}, BORDERICON_RIGHT}, {{201, 86}, BORDERICON_RIGHT}, {{201.0, 86.1}, BORDERICON_DOWN_RIGHT},
++        {{33.9, 121.0}, BORDERICON_DOWN_LEFT}, {{34, 121}, BORDERICON_DOWN},  {{166, 121}, BORDERICON_DOWN}, {{166.1, 121.0}, BORDERICON_DOWN_RIGHT},
++    };
++
++    for (const auto& test : CASES)
++        EXPECT_EQ(borderIconDirection(test.point, SIZE, ROUNDING, 2), test.direction) << test.point.x << ", " << test.point.y;
++}
++
++TEST(BorderIconDirection, EachCornerUsesItsOwnThreshold) {
++    const Vector2D     SIZE{200, 120};
++    const SCornerRadii ROUNDING{30, 0, 5, 15};
++
++    EXPECT_EQ(borderIconDirection({20, -1}, SIZE, ROUNDING, 2), BORDERICON_UP_LEFT);
++    EXPECT_EQ(borderIconDirection({180, -1}, SIZE, ROUNDING, 2), BORDERICON_UP);
++    EXPECT_EQ(borderIconDirection({190, -1}, SIZE, ROUNDING, 2), BORDERICON_UP_RIGHT);
++    EXPECT_EQ(borderIconDirection({201, 20}, SIZE, ROUNDING, 2), BORDERICON_RIGHT);
++    EXPECT_EQ(borderIconDirection({180, 121}, SIZE, ROUNDING, 2), BORDERICON_DOWN);
++    EXPECT_EQ(borderIconDirection({185, 121}, SIZE, ROUNDING, 2), BORDERICON_DOWN_RIGHT);
++    EXPECT_EQ(borderIconDirection({-1, 90}, SIZE, ROUNDING, 2), BORDERICON_LEFT);
++    EXPECT_EQ(borderIconDirection({-1, 100}, SIZE, ROUNDING, 2), BORDERICON_DOWN_LEFT);
++}
++
++TEST(BorderIconDirection, SquareCornersStillHaveTenPixelLeeway) {
++    const Vector2D SIZE{200, 120};
++
++    EXPECT_EQ(borderIconDirection({11.9, -1.0}, SIZE, {}, 2), BORDERICON_UP_LEFT);
++    EXPECT_EQ(borderIconDirection({12, -1}, SIZE, {}, 2), BORDERICON_UP);
++    EXPECT_EQ(borderIconDirection({188.1, 121.0}, SIZE, {}, 2), BORDERICON_DOWN_RIGHT);
++    EXPECT_EQ(borderIconDirection({188, 121}, SIZE, {}, 2), BORDERICON_DOWN);
++}
++
++TEST(BorderIconDirection, RightAndBottomBoxBoundariesAreOutside) {
++    const Vector2D SIZE{200, 120};
++
++    EXPECT_EQ(borderIconDirection({200, 60}, SIZE, SCornerRadii{20}, 2), BORDERICON_RIGHT);
++    EXPECT_EQ(borderIconDirection({100, 120}, SIZE, SCornerRadii{20}, 2), BORDERICON_DOWN);
++}
++
++TEST(BorderIconDirection, UniformLeewayKeepsPriorityWhenThresholdsOverlap) {
++    EXPECT_EQ(borderIconDirection({-1, 20}, {200, 20}, SCornerRadii{10}, 2), BORDERICON_UP_LEFT);
++    EXPECT_EQ(borderIconDirection({201, 20}, {200, 20}, SCornerRadii{10}, 2), BORDERICON_UP_RIGHT);
++    EXPECT_EQ(borderIconDirection({100, 20}, {200, 20}, SCornerRadii{10}, 2), BORDERICON_UP);
++}
++
++TEST(BorderIconDirection, BottomCornerLeewayDoesNotOverrideTheTopEdge) {
++    EXPECT_EQ(borderIconDirection({15, -1}, {200, 10}, SCornerRadii{0, 0, 0, 5}, 2), BORDERICON_UP);
++    EXPECT_EQ(borderIconDirection({185, -1}, {200, 10}, SCornerRadii{0, 0, 5, 0}, 2), BORDERICON_UP);
++}
++
++TEST(BorderIconDirection, RoundedInteriorCutoutsSelectMatchingCorners) {
++    const Vector2D     SIZE{200, 120};
++    const SCornerRadii ROUNDING{30, 20, 12, 4};
++    const struct {
++        Vector2D             point;
++        eBorderIconDirection direction;
++    } CASES[] = {
++        {{1, 1}, BORDERICON_UP_LEFT},
++        {{199, 1}, BORDERICON_UP_RIGHT},
++        {{199, 119}, BORDERICON_DOWN_RIGHT},
++        {{0.5, 119.5}, BORDERICON_DOWN_LEFT},
++    };
++
++    for (const auto& test : CASES) {
++        ASSERT_TRUE(Desktop::View::isInWindowCorner(test.point, SIZE, ROUNDING, 2.5F, 0));
++        EXPECT_EQ(borderIconDirection(test.point, SIZE, ROUNDING, 0), test.direction);
++    }
++}
+diff --git a/tests/protocols/DMABUF.cpp b/tests/protocols/DMABUF.cpp
+index e2b5189..5d50b56 100644
+--- a/tests/protocols/DMABUF.cpp
++++ b/tests/protocols/DMABUF.cpp
+@@ -354,17 +354,19 @@ class CDMABUFTestRenderer : public Render::IHyprRenderer {
+     void blend(bool) override {
+         ;
+     }
+-    void drawShadow(Render::CRenderContext&, const CBox&, int, float, int, const Config::CGradientValueData&, float, const Render::SWindowRenderPresentation&) override {
++    void drawShadow(Render::CRenderContext&, const CBox&, Math::SCornerRadii, float, int, const Config::CGradientValueData&, float,
++                    const Render::SWindowRenderPresentation&) override {
+         ;
+     }
+-    void drawShadow(Render::CRenderContext&, const CBox&, int, float, int, const Config::CGradientValueData&, const Config::CGradientValueData&, float, float,
++    void drawShadow(Render::CRenderContext&, const CBox&, Math::SCornerRadii, float, int, const Config::CGradientValueData&, const Config::CGradientValueData&, float, float,
+                     const Render::SWindowRenderPresentation&) override {
+         ;
+     }
+-    void drawGlow(Render::CRenderContext&, const CBox&, int, float, int, const Config::CGradientValueData&, float) override {
++    void drawGlow(Render::CRenderContext&, const CBox&, Math::SCornerRadii, float, int, const Config::CGradientValueData&, float) override {
+         ;
+     }
+-    void drawGlow(Render::CRenderContext&, const CBox&, int, float, int, const Config::CGradientValueData&, const Config::CGradientValueData&, float, float) override {
++    void drawGlow(Render::CRenderContext&, const CBox&, Math::SCornerRadii, float, int, const Config::CGradientValueData&, const Config::CGradientValueData&, float,
++                  float) override {
+         ;
+     }
+     void setViewport(int, int, int, int) override {
+diff --git a/tests/protocols/Output.cpp b/tests/protocols/Output.cpp
+index db3fff0..909da2c 100644
+--- a/tests/protocols/Output.cpp
++++ b/tests/protocols/Output.cpp
+@@ -15,6 +15,7 @@
+ #include <managers/eventLoop/EventLoopManager.hpp>
+ #include <output/Monitor.hpp>
+ #include <render/Renderer.hpp>
++#include <render/pass/SurfacePassElement.hpp>
+ 
+ #include <gtest/gtest.h>
+ #include <hyprutils/os/FileDescriptor.hpp>
+@@ -408,6 +409,50 @@ TEST_F(COutputTest, LockSurfaceRequestedAfterMonitorRemovalIsInertAndDestroyable
+     EXPECT_EQ(events.front().opcode, WL_CALLBACK_DONE);
+ }
+ 
++TEST_F(COutputTest, HiDpiRoundedSurfaceKeepsCornerBackdropAtFractionalPositions) {
++    auto                                previousPresentation = std::move(PROTO::presentation);
++    const Hyprutils::Utils::CScopeGuard restorePresentation{[&] { PROTO::presentation = std::move(previousPresentation); }};
++    PROTO::presentation = makeUnique<CPresentationProtocol>(&wp_presentation_interface, 2, "wp_presentation");
++
++    auto surface              = makeShared<CWLSurfaceResource>(makeShared<CWlSurface>(m_client, 6, 2));
++    surface->m_self           = surface;
++    surface->m_current.size   = {100, 100};
++    surface->m_current.opaque = CBox{{}, surface->m_current.size};
++    m_monitor->m_scale        = 2.F;
++
++    Render::CRenderContext ctx;
++    ctx.m_data.pMonitor = m_monitor;
++    for (const auto& rounding :
++         {Math::SCornerRadii{1}, Math::SCornerRadii{1, 0, 0, 0}, Math::SCornerRadii{0, 1, 0, 0}, Math::SCornerRadii{0, 0, 1, 0}, Math::SCornerRadii{0, 0, 0, 1}}) {
++        for (const double position : {100.75, -100.75}) {
++            CSurfacePassElement element{CSurfacePassElement::SRenderData{
++                .pMonitor  = m_monitor,
++                .pos       = {position, position},
++                .surface   = surface,
++                .w         = 100,
++                .h         = 100,
++                .rounding  = rounding * m_monitor->m_scale,
++                .dontRound = false,
++            }};
++
++            const auto          box    = element.getTexBox().scale(m_monitor->m_scale).round();
++            auto                opaque = element.opaqueRegion(ctx);
++            ASSERT_FALSE(opaque.empty());
++            // Match the logical-to-pixel conversion used by pass simplification.
++            opaque = opaque.getExtents().scale(m_monitor->m_scale).round();
++            EXPECT_TRUE(opaque.containsPoint(box.pos() + box.size() / 2.0));
++
++            for (const Vector2D offset : {Vector2D{0, 0}, Vector2D{199, 0}, Vector2D{199, 199}, Vector2D{0, 199}}) {
++                if (rounding.at(offset, box.size()) <= 0.F)
++                    continue;
++
++                // The one-pixel rendered radius leaves these corner pixels partially transparent.
++                EXPECT_FALSE(opaque.containsPoint(box.pos() + offset)) << "position=" << position << ", corner=" << offset.x << ',' << offset.y;
++            }
++        }
++    }
++}
++
+ static std::vector<uint32_t> outputStateEvents(uint32_t version) {
+     std::vector<uint32_t> events;
+     if (version >= 2)
+diff --git a/tests/protocols/WorkspaceCaptureSession.cpp b/tests/protocols/WorkspaceCaptureSession.cpp
+index d3b656e..1080468 100644
+--- a/tests/protocols/WorkspaceCaptureSession.cpp
++++ b/tests/protocols/WorkspaceCaptureSession.cpp
+@@ -323,17 +323,19 @@ class CSessionTestRenderer : public Render::IHyprRenderer {
+     void blend(bool) override {
+         ;
+     }
+-    void drawShadow(Render::CRenderContext&, const CBox&, int, float, int, const Config::CGradientValueData&, float, const Render::SWindowRenderPresentation&) override {
++    void drawShadow(Render::CRenderContext&, const CBox&, Math::SCornerRadii, float, int, const Config::CGradientValueData&, float,
++                    const Render::SWindowRenderPresentation&) override {
+         ;
+     }
+-    void drawShadow(Render::CRenderContext&, const CBox&, int, float, int, const Config::CGradientValueData&, const Config::CGradientValueData&, float, float,
++    void drawShadow(Render::CRenderContext&, const CBox&, Math::SCornerRadii, float, int, const Config::CGradientValueData&, const Config::CGradientValueData&, float, float,
+                     const Render::SWindowRenderPresentation&) override {
+         ;
+     }
+-    void drawGlow(Render::CRenderContext&, const CBox&, int, float, int, const Config::CGradientValueData&, float) override {
++    void drawGlow(Render::CRenderContext&, const CBox&, Math::SCornerRadii, float, int, const Config::CGradientValueData&, float) override {
+         ;
+     }
+-    void drawGlow(Render::CRenderContext&, const CBox&, int, float, int, const Config::CGradientValueData&, const Config::CGradientValueData&, float, float) override {
++    void drawGlow(Render::CRenderContext&, const CBox&, Math::SCornerRadii, float, int, const Config::CGradientValueData&, const Config::CGradientValueData&, float,
++                  float) override {
+         ;
+     }
+     void setViewport(int, int, int, int) override {
